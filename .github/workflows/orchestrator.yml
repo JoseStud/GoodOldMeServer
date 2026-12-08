@@ -177,10 +177,17 @@ jobs:
           echo "localhost resolution after patch:"
           getent hosts localhost
 
+      # Pin the Dagger CLI/engine. Unpinned, this action installs the newest
+      # release on every run, independently of the dagger-io SDK pin in
+      # ci/pyproject.toml, so a Dagger 1.0 release would change the engine
+      # under the next production deploy. 0.21.8 is the last engine proven
+      # against this pipeline (Aug 2026 runs reached health-gated-redeploy).
+      # Bump deliberately, together with the SDK when crossing a minor.
       - name: Install Dagger
         uses: dagger/dagger-for-github@v7
         with:
           verb: version
+          version: "0.21.8"
 
       - name: Install Infisical CLI
         run: |

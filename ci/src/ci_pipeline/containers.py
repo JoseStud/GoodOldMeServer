@@ -118,16 +118,26 @@ def infisical_container(
 def terraform_container(
     client: dagger.Client,
     *,
+    terraform_version: str = "",
     jq_version: str = "",
     jq_sha256: str = "",
 ) -> dagger.Container:
     """Alpine container with terraform, jq, curl, bash, and infisical CLI.
 
     Used by: portainer-apply.
+
+    The image tag must be pinned: goodoldme-portainer runs in TFC local
+    execution mode, so this CLI writes the workspace state. A floating tag
+    would let any upstream release silently change the state writer.
     """
+    if not terraform_version:
+        raise ValueError(
+            "TERRAFORM_VERSION must be pinned in .github/ci/tool-versions.lock; "
+            "refusing to run portainer-apply on a floating Terraform image."
+        )
     ctr = (
         client.container()
-        .from_("hashicorp/terraform:latest")
+        .from_(f"hashicorp/terraform:{terraform_version}")
         .with_exec(["apk", "add", "--no-cache", "bash", "curl", "git"])
     )
 
@@ -165,8 +175,10 @@ def webhook_container(
     )
     ctr = ctr.with_exec([
         "sh", "-c",
-        "curl -sSL https://github.com/hairyhenderson/gomplate/releases/latest/download/gomplate_linux-amd64"
-        " -o /usr/local/bin/gomplate && chmod +x /usr/local/bin/gomplate",
+        # -f: fail on HTTP errors instead of saving an error page as the binary.
+        "curl -fsSL https://github.com/hairyhenderson/gomplate/releases/latest/download/gomplate_linux-amd64"
+        " -o /usr/local/bin/gomplate && chmod +x /usr/local/bin/gomplate"
+        " && gomplate --version",
     ])
     return _install_infisical(ctr)
 
@@ -236,7 +248,11 @@ def container_from_profile(
         "base": lambda: base_container(client, **jq_kw),
         "network": lambda: network_container(client, **jq_kw, **yq_kw),
         "infisical": lambda: infisical_container(client, **jq_kw),
-        "terraform": lambda: terraform_container(client, **jq_kw),
+        "terraform": lambda: terraform_container(
+            client,
+            terraform_version=versions.get("TERRAFORM_VERSION", ""),
+            **jq_kw,
+        ),
         "webhook": lambda: webhook_container(client, **jq_kw, **yq_kw),
     }
 

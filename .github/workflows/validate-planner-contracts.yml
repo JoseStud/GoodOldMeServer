@@ -63,11 +63,14 @@ jobs:
 
   # CONTRACT: Intentionally does NOT wait for CI signals (WAIT_FOR_SUCCESS
   # defaults to false).  The orchestrator preflight sets WAIT_FOR_SUCCESS=true
-  # and polls up to 900s.  DO NOT add WAIT_FOR_SUCCESS here — it defeats
-  # the PR discipline gate.  See test_workflow_contracts.sh for the contract
-  # assertion.
+  # and polls up to 900s.  DO NOT add WAIT_FOR_SUCCESS here.
+  #
+  # Runs only on pushes to main: the `Jux` environment's deployment branch
+  # policy rejects every other ref (PR merge refs, feature branches), so
+  # running there produced a guaranteed red check with no signal. Do not
+  # widen Jux to PR refs to "fix" this — it holds production write tokens.
   stacks-sha-trust:
-    if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     environment: Jux
 
