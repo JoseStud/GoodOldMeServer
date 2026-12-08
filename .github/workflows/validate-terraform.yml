@@ -80,8 +80,13 @@ jobs:
   # of a read-only plan. PORTAINER_API_URL now uses the Tailscale IP directly
   # (accessed via the Dagger pipeline's SOCKS5 proxy), making a cloud runner
   # with deterministic public-IP egress unnecessary.
+  #
+  # Runs only on pushes to main: the `Jux` environment's deployment branch
+  # policy rejects every other ref (PR merge refs, feature branches), so
+  # running there produced a guaranteed red check with no signal. Do not
+  # widen Jux to PR refs to "fix" this — it holds production write tokens.
   tfc-speculative-plan:
-    if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'
     needs: terraform-validate
     runs-on: ubuntu-latest
     environment: Jux

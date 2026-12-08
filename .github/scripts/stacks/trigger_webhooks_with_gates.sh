@@ -144,7 +144,7 @@ visit_stack() {
     fi
   done < <(yq -r ".stacks.\"${stack}\".depends_on[]?" "${MANIFEST_PATH}")
 
-  unset VISITING["${stack}"]
+  unset 'VISITING[$stack]'
   VISITED["${stack}"]=1
   ORDERED_STACKS+=("${stack}")
 }
