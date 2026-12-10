@@ -130,6 +130,12 @@ data "infisical_secrets" "uptime" {
   folder_path  = "/stacks/uptime"
 }
 
+data "infisical_secrets" "congreso" {
+  env_slug     = "prod"
+  workspace_id = var.infisical_project_id
+  folder_path  = "/stacks/congreso"
+}
+
 locals {
   has_stacks_sha = var.stacks_sha != null
   github_repo_path = startswith(var.repository_url, "https://github.com/") ? trimprefix(var.repository_url, "https://github.com/") : (
@@ -163,6 +169,7 @@ locals {
   observability_secrets  = { for key, secret in data.infisical_secrets.observability.secrets : key => secret.value }
   ai_interface_secrets   = { for key, secret in data.infisical_secrets.ai_interface.secrets : key => secret.value }
   uptime_secrets         = { for key, secret in data.infisical_secrets.uptime.secrets : key => secret.value }
+  congreso_secrets       = { for key, secret in data.infisical_secrets.congreso.secrets : key => secret.value }
 
   portainer_stack_envs = {
     gateway = {
@@ -222,6 +229,11 @@ locals {
     cloud = {
       BASE_DOMAIN = local.infrastructure_secrets["BASE_DOMAIN"]
       TZ          = local.infrastructure_secrets["TZ"]
+    }
+    congreso = {
+      TZ                  = local.infrastructure_secrets["TZ"]
+      CONGRESO_DB_PASS    = local.congreso_secrets["CONGRESO_DB_PASS"]
+      CONGRESO_TS_AUTHKEY = local.congreso_secrets["CONGRESO_TS_AUTHKEY"]
     }
   }
 
