@@ -180,6 +180,8 @@
     - /mnt/swarm-shared/uptime-kuma/data
     # Cloud
     - /mnt/swarm-shared/cloud/filebrowser/database
+    # Congreso Watch
+    - /mnt/swarm-shared/congreso/backups
   when: inventory_hostname == groups['oci_nodes'][0]
 
 - name: Ensure Prometheus data directory ownership
@@ -244,4 +246,16 @@
     owner: "{{ service_user }}"
     group: "{{ service_group }}"
     mode: '0755'
+  when: inventory_hostname in groups['oci_nodes']
+
+- name: Create node-local state directories for Congreso Watch
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+    mode: '0755'
+  loop:
+    - /mnt/app_data/local/congreso/postgres
+    - /mnt/app_data/local/congreso/tailscale
   when: inventory_hostname in groups['oci_nodes']
