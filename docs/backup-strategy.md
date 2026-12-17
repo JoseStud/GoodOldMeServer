@@ -144,7 +144,7 @@ If one OCI node goes down and comes back:
 
 If a node needs full replacement:
 
-1. Provision a new instance via Terraform
+1. Provision a new instance via Terraform, replacing the instance and its Tailscale enrollment key in the same run (see [Replacing a Worker on Purpose](terraform/oci.md#replacing-a-worker-on-purpose))
 2. Run Ansible provisioning against the new node
 3. GlusterFS will perform a full resync from the surviving peer
 4. Rejoin Docker Swarm from the new node

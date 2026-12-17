@@ -4,11 +4,11 @@ This section covers the configuration management strategy, detailing every role,
 
 ## Architecture & Integration
 
-Ansible bridges raw Terraform-provisioned infrastructure and the Docker Swarm workloads. Local runs use a dynamic inventory plugin to auto-discover nodes from Terraform state, while CI renders a deterministic `inventory-ci.yml` artifact from Terraform Cloud outputs (`oci_public_ips`, `gcp_witness_tailscale_hostname`) before executing Ansible.
+Ansible bridges raw Terraform-provisioned infrastructure and the Docker Swarm workloads. Local runs use a dynamic inventory plugin to auto-discover nodes from Terraform state, while CI renders a deterministic `inventory-ci.yml` artifact from Terraform Cloud outputs (`oci_public_ips`, `gcp_witness_tailscale_hostname`) before executing Ansible. Every SSH session goes over Tailscale: public TCP 22 is closed on all nodes, and in CI `ansible_run.sh` replaces every `ansible_host` (the public IPv4 placeholders included) with the node's Tailscale IPv4 on every run, with no public-IPv4 fallback.
 
 The provisioning playbook is intentionally split into three plays:
 
-1. `Bootstrap OCI infrastructure` runs against `oci_nodes` first, using public IPv4 SSH reachability.
+1. `Bootstrap OCI infrastructure` runs against `oci_nodes` first, over Tailscale SSH (each worker joins the tailnet in its first-boot cloud-init).
 2. `Bootstrap GCP witness over Tailscale` runs against `gcp_witness` only after the witness becomes reachable through Tailscale MagicDNS.
 3. `Provision clustered services` runs against `all` once every node is reachable and phases 1-3 are complete.
 
@@ -85,7 +85,7 @@ project_path: ../../terraform/infra
 | `oci_nodes` | `'oci' in provider` | 2× OCI A1.Flex workers | `ubuntu` |
 | `gcp_witness` | `'google' in provider` | 1× GCP e2-micro witness | `debian` |
 
-**Host resolution:** OCI nodes use `public_ip` (IPv4); the GCP witness falls back to `witness_tailscale_hostname` (Tailscale MagicDNS) when `public_ip` is unavailable.
+**Host resolution:** Every node is addressed by its Tailscale machine name (MagicDNS): OCI nodes by their instance `display_name` (`app-worker-N`), the GCP witness by `witness_tailscale_hostname` (`swarm-witness`). Public IPv4 is never an SSH target, so run local playbooks from a machine on the tailnet.
 
 Because SSH ingress is disabled on the witness by default, the playbook does not include it in the initial OCI connectivity wait. The witness is waited on separately over Tailscale in its dedicated bootstrap play.
 
@@ -168,7 +168,7 @@ Expected runtimes below are guidance ranges for healthy nodes and network condit
 |------|-----------------|-------------------------|
 | Phase 1 (`phase1_base`) | 2-8 min | Block device not present (`/dev/sdb` mapping mismatch), partition/format permissions, mount failures on OCI nodes |
 | Phase 2 (`phase2_docker`) | 3-10 min | APT/GPG key fetch failures, Docker repository reachability, package lock contention |
-| Phase 3 (`phase3_tailscale`) | 1-5 min | Missing/invalid `TAILSCALE_AUTH_KEY`, outbound connectivity to Tailscale package/auth endpoints, witness first-boot Tailscale registration not yet complete, node already in inconsistent auth state |
+| Phase 3 (`phase3_tailscale`) | 1-5 min | Missing/invalid `TAILSCALE_AUTH_KEY` (only when a node must re-authenticate), outbound connectivity to Tailscale package/auth endpoints, first-boot Tailscale registration (OCI cloud-init, witness startup script) not yet complete, node already in inconsistent auth state |
 | Phase 4 (`phase4_glusterfs`) | 5-20 min | Peer probe failure over Tailscale, Gluster volume create/start errors, witness connectivity issues, mount and brick path availability |
 | Phase 4b (`sync-configs`) | <1-3 min | Missing source config files under `stacks/*/config`, GlusterFS mount/path permissions |
 | Phase 5 (`phase5_swarm`) | 2-8 min | Manager join token retrieval/use issues, Tailscale IP discovery problems, pre-existing conflicting swarm state |
@@ -206,9 +206,9 @@ Expected runtimes below are guidance ranges for healthy nodes and network condit
 
 After this phase, all 3 nodes (2 OCI + 1 GCP) can communicate over Tailscale's encrypted mesh using private IPs, regardless of cloud provider or network topology.
 
-On a healthy run, the GCP witness is usually already connected because Terraform bootstraps Tailscale in its first-boot startup script. The Ansible role still runs on the witness so it can verify that state and repair it if startup-time registration drifted or failed.
+On a healthy run, every node is already connected because Terraform enrolls it at first boot with its own single-use key (OCI cloud-init `runcmd`, witness startup script; see [OCI](terraform/oci.md#first-boot-tailscale-enrollment) and [GCP](terraform/gcp.md#enrollment-key)). The Ansible role still runs on every node so it can verify that state and repair it if registration drifted while the node stays reachable.
 
-> **Important:** The `TAILSCALE_AUTH_KEY` must be set as an environment variable before running the playbook. Generate an auth key from the Tailscale admin console.
+> **Important:** `TAILSCALE_AUTH_KEY` (Infisical `/infrastructure`) is needed only to re-enroll a node whose backend is not `Running`; the role asserts it is set in that case. Generate a single-use, `tag:server` auth key from the Tailscale admin console. A node that is fully off the tailnet cannot be reached over SSH at all; use the [SSH break-glass](network-architecture.md#ssh-break-glass) ladder.
 
 ### Phase 4: GlusterFS Distributed Storage
 
@@ -371,8 +371,10 @@ ansible/
 
 ## Running Ansible
 
+Run these from a machine on the tailnet (Tailscale SSH must allow it to reach `tag:server` as `ubuntu` and `debian`): public TCP 22 is closed, and the local inventory targets the Tailscale machine names.
+
 ```bash
-# Set the Tailscale auth key (required for Phase 3)
+# Only needed to re-enroll a node whose Tailscale backend is not Running (Phase 3)
 export TAILSCALE_AUTH_KEY="..."
 
 # Run the full provisioning playbook

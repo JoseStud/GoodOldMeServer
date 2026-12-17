@@ -24,7 +24,7 @@ flowchart LR
 
 | Path | Consumer | Secrets |
 |------|----------|---------|
-| `/infrastructure` | Terraform, Ansible, Scripts | `BASE_DOMAIN`, `CLOUDFLARE_API_TOKEN`, `TAILSCALE_AUTH_KEY`, `TZ`, `ZONE_ID` |
+| `/infrastructure` | Terraform, Ansible, Scripts | `BASE_DOMAIN`, `CLOUDFLARE_API_TOKEN`, `TAILSCALE_AUTH_KEY` (Ansible only), `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` (Terraform infra root), `TZ`, `ZONE_ID` |
 | `/management` | Terraform (Portainer provider), Operators | `PORTAINER_URL`, `PORTAINER_API_URL`, `PORTAINER_API_KEY`, `PORTAINER_LICENSE_KEY` |
 | `/deployments` | Terraform (auto-written), Dagger pipeline health-gated-redeploy, on-node webhook helper | `PORTAINER_WEBHOOK_URLS`, `WEBHOOK_URL_*` |
 | `/security` | Terraform (cloud-init), GitHub Actions (SSH) | `SSH_CA_PUBLIC_KEY`, `SSH_CA_PRIVATE_KEY`, `SSH_HOST_CA_PUBKEY` |
@@ -53,7 +53,7 @@ Use this as the source of truth for whether a value is operator-managed or autom
 | `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Platform | Auto-generated/re-written by Ansible `portainer_bootstrap` on bootstrap runs. Do not set manually. |
 | `/management/PORTAINER_URL`, `/management/PORTAINER_API_URL`, `/management/PORTAINER_API_KEY` | Platform | Auto-written by Ansible `portainer_bootstrap` after bootstrap (API key may be rotated). Do not set manually. |
 | `/deployments/PORTAINER_WEBHOOK_URLS` + `/deployments/WEBHOOK_URL_*` | Platform | Auto-written by Terraform `portainer` module on Portainer workspace apply. Do not edit manually. |
-| `TF_VAR_network_access_policy` (Terraform Cloud env var) | Security | Auto-created/updated by the `orchestrator.yml` `dagger-pipeline` preflight phase (`ci_pipeline/phases/preflight.py` / `network-policy-sync`). Do not set manually outside policy sync flow. |
+| `TF_VAR_network_access_policy` (Terraform Cloud env var) | Security | Operator-managed break-glass. No pipeline stage writes it. Keep it at `{"oci_ssh":{"enabled":false,"source_ranges":[]}}`; enable it only for an operator `/32` during an SSH break-glass window (`network_policy_sync.sh` with `BREAK_GLASS_POLICY_JSON`, or the TFC UI), then revoke it. See [SSH break-glass](network-architecture.md#ssh-break-glass). |
 | ~~`/stacks/management/PORTAINER_AUTOMATION_ALLOWED_CIDRS`~~ | ~~Security~~ | Removed — portainer-api Traefik route deleted; CI uses Tailscale IP directly, no IP allowlist. |
 
 > For first-run setup and required GitHub/TFC inputs, see [Infrastructure Orchestrator Cutover Checklist](meta-pipeline-cutover-checklist.md).
@@ -62,7 +62,8 @@ Use this as the source of truth for whether a value is operator-managed or autom
 
 | Path | Variables | Requirement | Owner | Notes |
 |------|-----------|-------------|-------|-------|
-| `/infrastructure` | `BASE_DOMAIN`, `TZ`, `CLOUDFLARE_API_TOKEN`, `ZONE_ID`, `TAILSCALE_AUTH_KEY` | Required | Operator | Baseline globals for stack rendering, DNS, and provisioning |
+| `/infrastructure` | `BASE_DOMAIN`, `TZ`, `CLOUDFLARE_API_TOKEN`, `ZONE_ID`, `TAILSCALE_AUTH_KEY` | Required | Operator | Baseline globals for stack rendering, DNS, and provisioning. `TAILSCALE_AUTH_KEY` is read only by Ansible (Phase 3 re-enrollment) and by `secret_validation.sh` for bootstrap runs; Terraform no longer reads it |
+| `/infrastructure` | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Required | Security | Tailscale OAuth client for the `terraform/infra` tailscale provider, which mints the per-instance single-use `tag:server` enrollment keys. A missing key fails the infra plan |
 | `/cloud-provider/oci` | `OCI_COMPARTMENT_OCID`, `OCI_IMAGE_OCID` | Required | Platform | Required for infra workspace apply |
 | `/cloud-provider/gcp` | `GCP_PROJECT_ID` | Required | Platform | Required for infra workspace apply |
 | `/security` | `SSH_CA_PUBLIC_KEY`, `SSH_CA_PRIVATE_KEY` (and host CA key if used) | Required | Security | `SSH_CA_PUBLIC_KEY` for cloud-init trust bootstrap; `SSH_CA_PRIVATE_KEY` for CI ephemeral cert signing |
@@ -94,7 +95,9 @@ Use this as the source of truth for whether a value is operator-managed or autom
 | `TZ` | IANA timezone (e.g. `America/New_York`, `Etc/UTC`) | All stacks, Pi-hole |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare dashboard → My Profile → API Tokens → Create Token → Zone:DNS:Edit | Traefik (ACME DNS challenge), `cloudflare-dns.sh` |
 | `ZONE_ID` | Cloudflare dashboard → select domain → Overview sidebar → Zone ID | `cloudflare-dns.sh` (also present in gateway `.env.tmpl` but not used by the compose) |
-| `TAILSCALE_AUTH_KEY` | Tailscale admin → Settings → Keys → Generate auth key | Ansible provisioning (`tailscale up --authkey=...`) |
+| `TAILSCALE_AUTH_KEY` | Tailscale admin → Settings → Keys → Generate auth key (single-use, tagged `tag:server`; do not store a reusable key) | Ansible Phase 3 only, to re-enroll a node whose backend is not `Running` (`tailscale up --authkey=...`); still required by `secret_validation.sh` for `RUN_ANSIBLE` until a companion change retires it. Terraform no longer reads it |
+| `TAILSCALE_OAUTH_CLIENT_ID` | Tailscale admin → Settings → Trust credentials (OAuth clients) → Generate: only the `auth_keys` write scope, tag `tag:server` (the tailnet policy's `tagOwners` must let the client assign it) | `terraform/infra` tailscale provider (`tailscale_tailnet_key` per instance). Separate from the GitHub `TS_OAUTH_CLIENT_ID` used for the CI runner's `tag:ci` |
+| `TAILSCALE_OAUTH_CLIENT_SECRET` | Shown once when the OAuth client above is generated | `terraform/infra` tailscale provider. It can mint `tag:server` keys, so rotate it in Infisical if exposed; it never lands on a VM |
 
 ### `/management` — Portainer
 
@@ -239,7 +242,7 @@ The `dagger-pipeline` job injects both `INFISICAL_MACHINE_IDENTITY_ID` and `INFI
 | Variable | How to Get | Used By |
 |----------|-----------|---------|
 | `INFISICAL_TOKEN` (infra repo) | Infisical service token with project read/write scope for automation paths | Required by any local/runner-side `terraform/portainer-root` apply, including the `orchestrator.yml` `dagger-pipeline` portainer-apply stage (`ci_pipeline/phases/portainer.py`) |
-| `STACKS_REPO_READ_TOKEN` (infra repo) | Fine-grained GitHub token on the stacks repo with `contents:read`, `checks:read`, and `statuses:read` | Trusted stacks SHA verification in `.github/scripts/stacks/verify_trusted_stacks_sha.sh` before preflight/network-policy/runtime-sync/Portainer stages consume `meta.stacks_sha` |
+| `STACKS_REPO_READ_TOKEN` (infra repo) | Fine-grained GitHub token on the stacks repo with `contents:read`, `checks:read`, and `statuses:read` | Trusted stacks SHA verification in `.github/scripts/stacks/verify_trusted_stacks_sha.sh` before preflight/runtime-sync/Portainer stages consume `meta.stacks_sha` |
 | `INFISICAL_AGENT_CLIENT_ID` (infra repo) | Universal Auth client id for the host-side Infisical Agent | Ansible `phase7_runtime_sync` and local Portainer webhook helper |
 | `INFISICAL_AGENT_CLIENT_SECRET` (infra repo) | Universal Auth client secret for the host-side Infisical Agent | Ansible `phase7_runtime_sync` and local Portainer webhook helper |
 | `TFC_TOKEN` (infra repo) | Terraform Cloud Team/API token with workspace run access | Orchestrator CI stages (Dagger pipeline phases + GHA jobs) for Terraform Cloud run/apply + state output inventory handover |
@@ -320,7 +323,7 @@ The management stack is **not** in this list.
 
 ## Private Webhook Automation
 
-Stacks validation runs in the stacks repo via `stacks/.github/workflows/stacks-ci.yml` (compose + manifest validation). Deployments are triggered by updating the stacks submodule pointer in the infra repo and pushing to `main`, which runs the orchestrator's full pipeline: preflight (stacks-sha-trust, secret-validation, network-policy-sync) → inventory-handover → ansible host subprocess (`phase7_runtime_sync`) → portainer phase (`sync-configs` config-sync, manifest-selected Portainer apply, health-gated webhook redeploy).
+Stacks validation runs in the stacks repo via `stacks/.github/workflows/stacks-ci.yml` (compose + manifest validation). Deployments are triggered by updating the stacks submodule pointer in the infra repo and pushing to `main`, which runs the orchestrator's full pipeline: preflight (stacks-sha-trust, secret-validation) with inventory-handover → Cloudflare DNS sync → ansible host subprocess (`phase7_runtime_sync`) → portainer phase (`sync-configs` config-sync, manifest-selected Portainer apply, health-gated webhook redeploy).
 
 ### Workflow timeout variables
 

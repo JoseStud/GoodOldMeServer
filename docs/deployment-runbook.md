@@ -285,13 +285,17 @@ Use this decision gate before running local/manual fallback commands.
 
 | Condition | Mode | Allowed actions | Controls required | Post-action reconciliation |
 |-----------|------|-----------------|------------------|----------------------------|
-| Terraform Cloud workspaces are reachable, metadata is healthy, and no urgent outage is active | Normal | `orchestrator.yml` execution, Terraform-managed apply paths, health-gated webhook redeploys | Follow cutover checklist prerequisites, run pipeline preflights, keep network policy sync enabled | Verify no drift via planned managed run and document execution reason/output |
+| Terraform Cloud workspaces are reachable, metadata is healthy, and no urgent outage is active | Normal | `orchestrator.yml` execution, Terraform-managed apply paths, health-gated webhook redeploys | Follow cutover checklist prerequisites, run pipeline preflights, keep the TFC `network_access_policy` variable disabled (`{"oci_ssh":{"enabled":false,"source_ranges":[]}}`) | Verify no drift via planned managed run and document execution reason/output |
 | Terraform Cloud control plane unavailable or degraded but service-impacting change is required | Break-Glass | Local `terraform -chdir=... apply` and/or direct `docker stack deploy` fallback commands | Record incident ticket/change record, limit operator set, keep commands scoped to impacted stack(s) only | Re-run normal managed workflow ASAP, confirm drift is cleared, attach evidence to incident record |
-| Portainer API allowlist propagation or webhook automation path is blocked during incident response | Break-Glass | Direct CLI stack deploy or targeted service update commands | Confirm operator SSH source is approved, capture exact commands and timestamps | Reconcile by rerunning managed redeploy and validating webhooks/allowlist behavior |
+| Portainer API allowlist propagation or webhook automation path is blocked during incident response | Break-Glass | Direct CLI stack deploy or targeted service update commands, from a machine on the tailnet | Confirm the operator machine is an approved tailnet device, capture exact commands and timestamps | Reconcile by rerunning managed redeploy and validating webhooks/allowlist behavior |
+| Tailscale coordination plane unavailable (existing tunnels still up) | Wait | Nothing: the orchestrator fails at "Connect to Tailnet" before changing anything, and Swarm, GlusterFS and public 80/443 keep working over established tunnels | Do not open public SSH for this case | Re-run the orchestrator once Tailscale recovers |
+| One node off the tailnet, Tailscale SSH broken, or a node unreachable over Tailscale | Break-Glass | Follow the [SSH break-glass](network-architecture.md#ssh-break-glass) ladder: operator `/32` via `network_policy_sync.sh` (`SHADOW_MODE=true` dry run first) plus a confirmed infra run, then SSH with a CA-signed certificate; serial console for sshd/network failures or the witness | One operator `/32` only, never a broad range; record the window's start and end | Revoke with `network_policy_revoke_ssh.sh` plus a confirmed infra run, confirm `nc -z -w5 <public IP> 22` fails again, then re-run the orchestrator |
 | Routine updates with no control-plane issues | Normal | GitOps webhook path and Terraform `portainer-root` managed apply only | Standard review + validation checks | Confirm expected job chain completed and archive logs/artifacts |
 
 ```bash
 # Local fallback (if not using Terraform Cloud workspaces)
+# terraform/infra reads the Tailscale OAuth client (TAILSCALE_OAUTH_CLIENT_ID/SECRET)
+# from Infisical /infrastructure through the same infisical provider as in TFC.
 terraform -chdir=terraform/infra apply
 terraform -chdir=terraform/portainer-root apply
 ```

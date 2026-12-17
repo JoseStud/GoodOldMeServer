@@ -13,7 +13,19 @@ The module creates:
   - `allow_ssh` — TCP port 22 from explicit IPv6 `ssh_allowed_cidrs` with `ssh-access` target tag (only when `ssh_enabled=true`)
 - A single **e2-micro** Debian 12 instance (`swarm-witness`) with dual-stack networking and premium-tier IPv6
 
-Tailscale is installed at first boot via the Terraform-managed instance startup script (using the `tailscale_auth_key` input). The script ensures the `debian` user exists, retries Tailscale installation and authentication, enables `tailscaled`, and brings the witness onto the mesh before Ansible targets it through Tailscale MagicDNS. After provisioning, Ansible connects to the witness via that MagicDNS hostname and joins it to the Docker Swarm as a manager. The witness communicates with OCI workers over the Tailscale mesh.
+Tailscale is installed at first boot via the Terraform-managed instance startup script (using the `tailscale_auth_key` input). The script ensures the `debian` user exists, retries Tailscale installation and authentication, enables `tailscaled`, and brings the witness onto the mesh as `swarm-witness` (`tag:server`, Tailscale SSH) before Ansible targets it through Tailscale MagicDNS. After provisioning, Ansible connects to the witness via that MagicDNS hostname and joins it to the Docker Swarm as a manager. The witness communicates with OCI workers over the Tailscale mesh.
+
+### Enrollment Key
+
+`tailscale_auth_key` is the witness's own enrollment key, `tailscale_tailnet_key.witness` in the infra root. It is created by the `tailscale/tailscale` provider (authenticated by the OAuth client in Infisical `/infrastructure`) as single-use, pre-authorized, non-ephemeral, tagged `tag:server`, and expiring one hour after creation. It is never recreated once used or expired. The infra root no longer reads the reusable Infisical `TAILSCALE_AUTH_KEY`.
+
+The key is interpolated into `metadata["startup-script"]`, which any process on the VM can read from the metadata server, including Swarm global services such as `portainer-agent`, `node-exporter` and `cadvisor`. That is acceptable only because the key is single-use and short-lived: once the witness has enrolled, or an hour has passed, nothing in metadata can enroll a device. A change of the key updates `metadata["startup-script"]` in place, with no reboot and no replacement. Keep it in `metadata["startup-script"]`: the separate `metadata_startup_script` attribute forces a recreate.
+
+### Boot-Time Guard
+
+GCE re-runs the startup script on every boot. After `tailscaled` is active, the script polls `tailscale status --json` for up to 60 seconds until `BackendState` leaves `NoState`/`Starting`. When it is `Running`, the script exits 0 without `tailscale up`, so a used or expired key is never presented. Only a witness that is not connected runs `tailscale up` with the key (3 attempts, 10 seconds apart). The script log is in `journalctl -u google-startup-scripts`.
+
+If the witness ever has to re-enroll after its key was used or expired (for example after its Tailscale state was lost), replace only its key (`terraform -chdir=terraform/infra apply -replace='tailscale_tailnet_key.witness'`, or the Terraform Cloud "Replace resources" option). The new key reaches `metadata["startup-script"]` in place; then reboot the witness within the hour so the startup script joins with it. If the witness itself is recreated, replace its key in the same run.
 
 > **Note:** The witness instance has no external IPv4 `access_config` — it is reachable only via its external IPv6 address or through the Tailscale mesh.
 
@@ -23,7 +35,7 @@ Tailscale is installed at first boot via the Terraform-managed instance startup 
 
 SSH to the GCP witness is **disabled by default** (`ssh_enabled=false`). The infra root module intentionally omits `ssh_enabled` and `ssh_allowed_cidrs` when calling the GCP module — Ansible connects via Tailscale MagicDNS (`witness_tailscale_hostname`), not via the external IPv6 address. The Ansible playbook therefore waits on the witness in a dedicated Tailscale-based bootstrap play instead of treating it like a public-SSH-reachable host.
 
-The GCP module accepts `ssh_enabled` and `ssh_allowed_cidrs` inputs for break-glass scenarios, but these are not wired into `TF_VAR_network_access_policy` at the infra root level. To enable SSH, pass these inputs directly when calling the module.
+The GCP module accepts `ssh_enabled` and `ssh_allowed_cidrs` inputs for break-glass scenarios, but these are not wired into `TF_VAR_network_access_policy` at the infra root level. To enable SSH, pass these inputs directly when calling the module, together with an `ssh-keys` metadata entry: the witness's sshd does not trust the SSH CA. The GCP serial console (`serial-port-enable` metadata plus a local password) is the other way in. See [SSH break-glass](../network-architecture.md#ssh-break-glass).
 
 ## Common Validation Errors
 
@@ -67,11 +79,11 @@ No modules.
 | Name | Description | Type | Default | Required |
 |------|-------------|------|---------|:--------:|
 | <a name="input_gcp_project"></a> [gcp\_project](#input\_gcp\_project) | GCP project ID (injected from Infisical) | `string` | n/a | yes |
-| <a name="input_tailscale_auth_key"></a> [tailscale\_auth\_key](#input\_tailscale\_auth\_key) | Tailscale reusable auth key for witness node self-registration at first boot | `string` | n/a | yes |
 | <a name="input_gcp_region"></a> [gcp\_region](#input\_gcp\_region) | GCP region for the subnet and resources | `string` | `"us-central1"` | no |
 | <a name="input_gcp_zone"></a> [gcp\_zone](#input\_gcp\_zone) | GCP zone for the compute instance | `string` | `"us-central1-a"` | no |
 | <a name="input_ssh_allowed_cidrs"></a> [ssh\_allowed\_cidrs](#input\_ssh\_allowed\_cidrs) | List of IPv6 CIDR blocks allowed to SSH into the witness instance | `list(string)` | `[]` | no |
 | <a name="input_ssh_enabled"></a> [ssh\_enabled](#input\_ssh\_enabled) | Whether SSH ingress should be managed for the witness instance | `bool` | `false` | no |
+| <a name="input_tailscale_auth_key"></a> [tailscale\_auth\_key](#input\_tailscale\_auth\_key) | Single-use, pre-authorized tag:server Tailscale auth key for the witness's first-boot enrollment (expires within an hour; never presented once the node is Running) | `string` | n/a | yes |
 
 ## Outputs
 
