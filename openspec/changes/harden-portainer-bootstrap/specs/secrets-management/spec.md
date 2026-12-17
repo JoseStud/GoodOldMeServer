@@ -35,7 +35,7 @@ These secrets SHALL be written by automation rather than by operators:
 
 #### Scenario: Bootstrap write-back
 - **WHEN** `portainer_bootstrap` runs with a non-empty `INFISICAL_PROJECT_ID`
-- **THEN** it runs `infisical secrets set ... --env=prod` on the controller (`delegate_to: localhost`, `run_once`) for `PORTAINER_API_KEY`, and for `PORTAINER_ADMIN_PASSWORD_HASH` only when it had to generate a new hash
+- **THEN** it runs `infisical secrets set ... --env=prod` on the controller (`delegate_to: localhost`, once, from the primary manager's task) for `PORTAINER_API_KEY`, and for `PORTAINER_ADMIN_PASSWORD_HASH` only when it had to generate a new hash
 - **AND** it writes `PORTAINER_URL=https://portainer.<BASE_DOMAIN>` unless the base domain is `localhost`, and `PORTAINER_API_URL=http://<ts_ip>:9000/api` only when `ts_ip` is defined
 
 #### Scenario: Stored admin hash still valid

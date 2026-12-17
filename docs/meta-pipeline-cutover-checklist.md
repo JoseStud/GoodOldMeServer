@@ -9,7 +9,7 @@ These values are managed by automation after bootstrap and are not operator-owne
 
 | Item | Requirement | Owner | Notes | Checkbox |
 |------|-------------|-------|-------|----------|
-| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Required | Platform | Rewritten on every bootstrap run from `PORTAINER_ADMIN_PASSWORD` (bcrypt). Do not set manually. | [ ] |
+| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Required | Platform | Generated once from `PORTAINER_ADMIN_PASSWORD` (bcrypt) and rewritten only when missing or mismatched with it. Do not set manually. | [ ] |
 | `/management/PORTAINER_URL` | Required | Platform | Written after Portainer bootstrap. Do not set manually. | [ ] |
 | `/management/PORTAINER_API_URL` | Required | Platform | Written after Portainer bootstrap. Do not set manually. | [ ] |
 | `/management/PORTAINER_API_KEY` | Required | Platform | Repaired/rotated as needed during bootstrap. Do not set manually. | [ ] |

@@ -64,10 +64,12 @@ The block volumes contain `/mnt/app_data`, which holds the GlusterFS brick plus 
 │   ├── ai-interface/{open-webui,openclaw/config}/
 │   ├── observability/{prometheus_data,grafana_data,prometheus,loki,promtail,alertmanager,alertmanager_data}/
 │   ├── gateway/traefik_acme/
-│   ├── management/{homarr/appdata,portainer/data}/
+│   ├── management/homarr/appdata/
 │   ├── network/{vaultwarden/data,pihole/node*/etc-*}/
 │   ├── uptime-kuma/data/
 │   └── cloud/filebrowser/database/
+├── backups/
+│   └── portainer/        # primary manager only: Portainer reset archives (root, 0700/0600)
 └── local/
     ├── ai-interface/open-webui-db/
     ├── auth/authelia-db/
@@ -80,6 +82,8 @@ The block volumes contain `/mnt/app_data`, which holds the GlusterFS brick plus 
 ```
 
 GlusterFS-backed data exists on both worker volumes, but `/mnt/app_data/local/...` exists only on the worker that owns the pinned service. OCI block-volume backups still cover both layouts, but PostgreSQL/MariaDB dumps remain the safer recovery path for Vaultwarden, Authelia, Grafana, Open WebUI, Homarr, and Uptime Kuma.
+
+> **Portainer data is not on the block volume.** `portainer-server` keeps its database in the node-local Docker volume `management_portainer_db` on the primary manager's boot disk (`app-worker-1`), so neither GlusterFS nor the Silver policy covers it. The only copies are the archives written by an explicit Portainer reset (`-e portainer_force_reset=true`) to `/mnt/app_data/backups/portainer/management_portainer_db-<UTC timestamp>.tar.gz` on that node; those archives are on the block volume and are covered. They contain secrets (stack environments, admin hash, API token digests), so they are root-only, and pruning them is manual. See [Reset or Restore Portainer](deployment-runbook.md#reset-or-restore-portainer).
 
 ### Restoring from Block Volume Backup
 
@@ -305,6 +309,7 @@ Authelia's config directory is bind-mounted from GlusterFS (`/mnt/swarm-shared/a
 | Grafana DB | PostgreSQL dump | Manual | — | No |
 | Open WebUI DB | PostgreSQL dump | Manual | — | No |
 | Homarr DB | PostgreSQL dump | Manual | — | No |
+| Portainer DB | Archive written by an explicit Phase 6 reset | Manual (reset only) | Manual pruning | No |
 | Uptime Kuma DB | MariaDB dump | Manual | — | No |
 | Pi-hole config | Teleporter export | Manual | — | No |
 | Grafana dashboards | API export | Manual | — | No |

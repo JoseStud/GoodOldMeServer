@@ -50,7 +50,7 @@ Use this as the source of truth for whether a value is operator-managed or autom
 
 | Variable / Path | Owner | Mutability |
 |-----------------|-------|------------|
-| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Platform | Auto-generated/re-written by Ansible `portainer_bootstrap` on bootstrap runs. Do not set manually. |
+| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Platform | Generated once by Ansible `portainer_bootstrap` and rewritten only when missing or mismatched with `PORTAINER_ADMIN_PASSWORD`. Do not set manually. |
 | `/management/PORTAINER_URL`, `/management/PORTAINER_API_URL`, `/management/PORTAINER_API_KEY` | Platform | Auto-written by Ansible `portainer_bootstrap` after bootstrap (API key may be rotated). Do not set manually. |
 | `/deployments/PORTAINER_WEBHOOK_URLS` + `/deployments/WEBHOOK_URL_*` | Platform | Auto-written by Terraform `portainer` module on Portainer workspace apply. Do not edit manually. |
 | `TF_VAR_network_access_policy` (Terraform Cloud env var) | Security | Operator-managed break-glass. No pipeline stage writes it. Keep it at `{"oci_ssh":{"enabled":false,"source_ranges":[]}}`; enable it only for an operator `/32` during an SSH break-glass window (`network_policy_sync.sh` with `BREAK_GLASS_POLICY_JSON`, or the TFC UI), then revoke it. See [SSH break-glass](network-architecture.md#ssh-break-glass). |
@@ -67,7 +67,7 @@ Use this as the source of truth for whether a value is operator-managed or autom
 | `/cloud-provider/oci` | `OCI_COMPARTMENT_OCID`, `OCI_IMAGE_OCID` | Required | Platform | Required for infra workspace apply |
 | `/cloud-provider/gcp` | `GCP_PROJECT_ID` | Required | Platform | Required for infra workspace apply |
 | `/security` | `SSH_CA_PUBLIC_KEY`, `SSH_CA_PRIVATE_KEY` (and host CA key if used) | Required | Security | `SSH_CA_PUBLIC_KEY` for cloud-init trust bootstrap; `SSH_CA_PRIVATE_KEY` for CI ephemeral cert signing |
-| `/stacks/management` | `HOMARR_SECRET_KEY`, `PORTAINER_ADMIN_PASSWORD` | Required | Operator | Needed before Phase 6 Portainer bootstrap |
+| `/stacks/management` | `HOMARR_SECRET_KEY`, `HOMARR_DB_PASS`, `PORTAINER_ADMIN_PASSWORD` | Required | Operator | Needed before Phase 6 Portainer bootstrap (validated by the orchestrator preflight; Phase 6 fails fast when any is empty) |
 | `/stacks/gateway` | `ACME_EMAIL`, `DOCKER_SOCKET_PROXY_URL` | Required | Operator | Required for gateway stack certificate/Docker provider wiring |
 | `/stacks/identity` | `AUTHELIA_JWT_SECRET`, `AUTHELIA_SESSION_SECRET`, `POSTGRES_PASSWORD`, `AUTHELIA_USERS_DATABASE_YAML`, SMTP+OIDC secrets | Required | Security | Required for first auth deploy, initial login, and SSO readiness |
 | `/stacks/network` | `VW_DB_PASS`, `VW_ADMIN_TOKEN`, `PIHOLE_PASSWORD` | Required | Operator | Required for network stack stateful services |
@@ -161,8 +161,8 @@ The management stack (Portainer + Homarr) is deployed by Ansible, not Terraform,
 |----------|-----------|--------|
 | `HOMARR_SECRET_KEY` | Generate: `openssl rand -hex 32` | Homarr `SECRET_ENCRYPTION_KEY` |
 | `HOMARR_DB_PASS` | Generate: `openssl rand -base64 32` | Homarr PostgreSQL backend (`DATABASE_PASSWORD`) |
-| `PORTAINER_ADMIN_PASSWORD` | Choose a strong password or generate: `openssl rand -base64 24` | Ansible `portainer_bootstrap` role — hashed to bcrypt at deploy time and passed to Portainer via `--admin-password`; plaintext used for bootstrap/post-bootstrap Portainer auth and by the Terraform Portainer provider as `api_password` |
-| `PORTAINER_ADMIN_PASSWORD_HASH` | **Auto-generated and rewritten by Ansible on every bootstrap run** (`password_hash('bcrypt')`) and written to Infisical `/stacks/management` for Infisical Agent renders — do not set manually | Portainer `--admin-password` CLI flag (set in `docker-compose.yml`) |
+| `PORTAINER_ADMIN_PASSWORD` | Choose a strong password or generate: `openssl rand -base64 24` | Ansible `portainer_bootstrap` role — its bcrypt hash is passed to Portainer via `--admin-password`, which Portainer applies only when it creates the admin on an empty database; plaintext used for bootstrap/post-bootstrap Portainer auth and by the Terraform Portainer provider as `api_password`. To change it, change the admin password in Portainer first, then in Infisical |
+| `PORTAINER_ADMIN_PASSWORD_HASH` | **Generated once by Ansible and rewritten only when missing or mismatched with `PORTAINER_ADMIN_PASSWORD`** (`password_hash('bcrypt')`; a stored hash that verifies is reused) and written to Infisical `/stacks/management` for Infisical Agent renders — do not set manually | Portainer `--admin-password` CLI flag (set in `docker-compose.yml`) |
 | ~~`PORTAINER_AUTOMATION_ALLOWED_CIDRS`~~ | Removed — portainer-api Traefik route deleted; CI uses Tailscale IP. | N/A |
 
 ### `/stacks/network` — Vaultwarden + Pi-hole

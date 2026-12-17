@@ -56,8 +56,8 @@ sequenceDiagram
 
     Note over PB,GCP: Phase 6 — Portainer Bootstrap
     PB->>OCI1: portainer_bootstrap role (deploy management stack)
-    PB->>OCI1: Wait for Portainer API health
-    PB->>OCI1: Init admin user + create API key
+    PB->>OCI1: Wait for Portainer API health (fail, never wipe)
+    PB->>OCI1: Ensure agent endpoint + repair/rotate API key
     PB->>OCI1: Write PORTAINER_URL + PORTAINER_API_URL + API_KEY to Infisical /management
 
     Note over PB,GCP: Phase 7 — Runtime Sync
@@ -172,7 +172,7 @@ Expected runtimes below are guidance ranges for healthy nodes and network condit
 | Phase 4 (`phase4_glusterfs`) | 5-20 min | Peer probe failure over Tailscale, Gluster volume create/start errors, witness connectivity issues, mount and brick path availability |
 | Phase 4b (`sync-configs`) | <1-3 min | Missing source config files under `stacks/*/config`, GlusterFS mount/path permissions |
 | Phase 5 (`phase5_swarm`) | 2-8 min | Manager join token retrieval/use issues, Tailscale IP discovery problems, pre-existing conflicting swarm state |
-| Phase 6 (`phase6_portainer`) | 2-12 min | Portainer API health timeout, invalid bootstrap credentials/env vars, Infisical write/auth failures for `/management` and `/stacks/management` |
+| Phase 6 (`phase6_portainer`) | 2-12 min | Missing management inputs (fails before any host change), Portainer readiness timeout (fails with task states; no data removed), admin password changed in Infisical but not in Portainer, Infisical write/auth failures for `/management` and `/stacks/management` |
 | Phase 7 (`phase7_runtime_sync`) | 2-10 min | Missing Universal Auth credentials, `/opt/stacks` sync drift, Infisical package install failures, systemd restart failures |
 
 ### Phase 1: Base System Setup
@@ -280,37 +280,50 @@ GlusterFS shared directories are owned by `media-srv:media-srv` (UID/GID 1500) w
 
 ### Phase 6: Portainer Bootstrap
 
-**Applies to:** First OCI manager node only
+**Applies to:** First OCI manager node only (`groups['oci_nodes'][0]`, where `portainer-server` is pinned to `app-worker-1`)
 
 The import's `when: inventory_hostname == groups['oci_nodes'][0]` is copied onto every role task, so the other hosts skip each task. The role's controller-side Infisical writes are `run_once` tasks, which Ansible evaluates for the first active host of the play only, and `PORTAINER_API_URL` reads that host's `ts_ip` fact from phase 5. A phase-6 check therefore fails the run on `groups['oci_nodes'][0]` if it is not the first active host of the cluster play; `inventory-ci.yml` lists `oci-node-1` first.
 
 | Role | What It Does |
 |------|-------------|
-| `portainer_bootstrap` | Deploys the management stack (Portainer server + agent + Homarr) via `docker stack deploy`, waits for the Portainer API to be healthy, generates a bcrypt hash of the admin password, writes `PORTAINER_ADMIN_PASSWORD_HASH` to Infisical `/stacks/management`, repairs/rotates the Portainer API key if needed, and writes `PORTAINER_URL` + `PORTAINER_API_URL` + `PORTAINER_API_KEY` to Infisical `/management` |
+| `portainer_bootstrap` | Deploys the management stack (Portainer server + agent + Homarr) via `docker stack deploy` with the exact variable set of `stacks/management/.env.tmpl`, reuses or (only when needed) regenerates `PORTAINER_ADMIN_PASSWORD_HASH`, waits for the Portainer API to be healthy, ensures the agent endpoint, repairs/rotates the Portainer API key if needed, and writes `PORTAINER_URL` + `PORTAINER_API_URL` + `PORTAINER_API_KEY` to Infisical `/management` |
 
 **Detailed flow:**
-1. Generate a bcrypt hash of `PORTAINER_ADMIN_PASSWORD` (Ansible `password_hash('bcrypt')` filter)
-2. Stage the trusted `stacks/management/docker-compose.yml` from the controller checkout onto the primary manager under `/opt/stacks/management/docker-compose.yml`
-3. Deploy the management stack using `docker stack deploy -c /opt/stacks/management/docker-compose.yml management`, passing `PORTAINER_ADMIN_PASSWORD_HASH` as an environment variable
-4. Wait for `http://localhost:9000/api/system/status` to return HTTP 200 (up to 120s)
-5. Admin user is initialized automatically by Portainer via the `--admin-password` CLI flag (bcrypt hash) — no API call needed. This is idempotent and avoids transmitting the plaintext password over HTTP
-6. Authenticate via `POST /api/auth` to get a JWT
-7. Validate any existing `PORTAINER_API_KEY` from environment (`GET /api/system/status`); if missing/invalid, rotate `terraform-managed` token(s) and mint a new raw key
-8. Write `PORTAINER_ADMIN_PASSWORD_HASH` to Infisical `/stacks/management`
-9. Write `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` to Infisical `/management` via the Infisical CLI
-10. Verify the API key works against the Portainer status endpoint
+1. **Check inputs (controller only, before any host change).** Read the variable names from the `KEY=` lines of the trusted `stacks/management/.env.tmpl` (today `BASE_DOMAIN`, `TZ`, `HOMARR_SECRET_KEY`, `PORTAINER_ADMIN_PASSWORD_HASH`, `HOMARR_DB_PASS`). Every name except the hash, plus `PORTAINER_ADMIN_PASSWORD`, must be non-empty in the controller environment. Otherwise the role fails with a message that names only the missing variables. A template without `KEY=` lines also fails.
+2. **Resolve the admin hash.** If `PORTAINER_ADMIN_PASSWORD_HASH` (injected from `/stacks/management`) is a bcrypt hash and recomputing bcrypt over `PORTAINER_ADMIN_PASSWORD` with its variant, cost and salt reproduces it, it is reused unchanged. Otherwise (missing, malformed, mismatched, or any error while recomputing) a new hash is generated with `password_hash('bcrypt', rounds=12)` and written to Infisical `/stacks/management` before the deploy.
+3. Stage the trusted `stacks/management/docker-compose.yml` from the controller checkout onto the primary manager under `/opt/stacks/management/docker-compose.yml`
+4. Only with `-e portainer_force_reset=true` (local runs only): archive and reset the Portainer database. See [Reset or Restore Portainer](deployment-runbook.md#reset-or-restore-portainer).
+5. Deploy the management stack using `docker stack deploy -c /opt/stacks/management/docker-compose.yml --with-registry-auth management`, with the variables from step 1 and the hash from step 2 as its environment, and no defaults. With unchanged inputs the service specs do not change, so re-runs restart nothing.
+6. Wait for a Running `portainer-agent` task, then for `http://localhost:9000/api/system/status` to return HTTP 200 (up to 120s). If either wait runs out, the role prints only the `portainer-server`/`portainer-agent` task names, states and errors, and fails. **It never removes the stack, the service or the `management_portainer_db` volume on its own.**
+7. Authenticate via `POST /api/auth` to get a JWT. The admin user was created by Portainer from the `--admin-password` hash when it initialized an empty database; an existing database ignores that flag.
+8. Ensure the `primary` agent endpoint exists (one idempotent task with a fresh JWT per retry)
+9. Validate any existing `PORTAINER_API_KEY` from environment (`GET /api/system/status`); if missing/invalid, rotate `terraform-managed` token(s) and mint a new raw key
+10. Write `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` to Infisical `/management` via the Infisical CLI
+11. Verify the API key works against the Portainer status endpoint, then print a summary whose `Admin Hash` line reads `reused (verified against PORTAINER_ADMIN_PASSWORD)`, `written to Infisical /stacks/management`, or `MANUAL — …` when `INFISICAL_PROJECT_ID` is empty
 
-> Ownership note: `PORTAINER_ADMIN_PASSWORD_HASH`, `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` become automation-managed after bootstrap. Terraform now authenticates to Portainer with `PORTAINER_ADMIN_PASSWORD` from `/stacks/management`, while the API key remains automation-managed for other API-based workflows. See [Infisical Workflow](infisical-workflow.md#variable-ownership--mutability).
+> Ownership note: `PORTAINER_ADMIN_PASSWORD_HASH`, `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` become automation-managed after bootstrap. The hash is generated once and rewritten only when missing or mismatched with `PORTAINER_ADMIN_PASSWORD`. Terraform now authenticates to Portainer with `PORTAINER_ADMIN_PASSWORD` from `/stacks/management`, while the API key remains automation-managed for other API-based workflows. See [Infisical Workflow](infisical-workflow.md#variable-ownership--mutability).
+
+> **Changing the admin password:** Portainer reads `--admin-password` only when it creates the admin user on an empty database. To rotate `PORTAINER_ADMIN_PASSWORD`, change the admin password in Portainer first, then update it in Infisical. The next Phase 6 run then finds a mismatched hash and writes a new one. If you update Infisical first, Phase 6 fails at `POST /auth`.
+
+> **Log output:** Phase 6 runs in public Actions logs. Every task that carries the admin password, the hash, a JWT, an API key or a Homarr secret runs with `no_log`. Failures show only step names, HTTP or exit codes, counts and Swarm task states, for example `STEP=create HTTP=500` from the endpoint task. Read detailed logs (`docker service logs`, `docker service ps --no-trunc`) over SSH on the primary manager and keep them private.
 
 **Why Ansible and not Terraform?** Portainer is the control plane that Terraform's Portainer provider talks to. Terraform cannot create the thing it depends on to authenticate. Ansible bootstraps Portainer as infrastructure, then Terraform manages the application stacks through it.
 
-> **Required environment variables:**
-> - `PORTAINER_ADMIN_PASSWORD` — initial admin password (hashed to bcrypt at deploy time; plaintext is used only for JWT auth to create the API key)
-> - `BASE_DOMAIN` — your domain (e.g., `example.com`)
-> - `INFISICAL_PROJECT_ID` — Infisical project ID
-> - `HOMARR_SECRET_KEY` — Homarr encryption key
+> **Required environment variables** (no defaults; the role fails before touching the host when any is empty):
+> - `BASE_DOMAIN`, `TZ` — from Infisical `/infrastructure`
+> - `HOMARR_SECRET_KEY`, `HOMARR_DB_PASS` — from Infisical `/stacks/management`
+> - `PORTAINER_ADMIN_PASSWORD` — admin password from `/stacks/management` (its bcrypt hash goes to Portainer; the plaintext is used only for JWT auth to manage the API key)
+> - `INFISICAL_PROJECT_ID` — Infisical project ID for the write-backs (without it, the hash and API key must be set manually)
 >
-> The workflow-backed bootstrap path writes Portainer secrets back to Infisical from the OIDC-authenticated controller session, so it no longer requires `INFISICAL_TOKEN` for this phase.
+> The list follows the `KEY=` lines of `stacks/management/.env.tmpl`: a variable added there becomes required here. `PORTAINER_ADMIN_PASSWORD_HASH` and `PORTAINER_API_KEY` are optional inputs (reused when valid). The workflow-backed bootstrap path writes Portainer secrets back to Infisical from the OIDC-authenticated controller session, so it no longer requires `INFISICAL_TOKEN` for this phase.
+>
+> Local runs must provide the same environment as CI. Wrap `ansible-playbook` in the same nested `infisical run` as `.github/scripts/stages/ansible_run.sh`:
+> ```bash
+> ANSIBLE_ROLES_PATH=ansible/roles \
+>   infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/infrastructure -- \
+>   infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/stacks/management -- \
+>   ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase6_portainer
+> ```
 
 ### Phase 7: Runtime Sync
 

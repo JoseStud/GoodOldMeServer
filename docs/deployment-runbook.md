@@ -17,7 +17,7 @@ Before deploying any stack, verify that all infrastructure layers are operationa
 | Tailscale mesh active (CI) | `dagger-pipeline` job connects Tailscale via `tailscale/github-action@v3` — verify `TS_OAUTH_CLIENT_ID` + `TS_OAUTH_SECRET` are set | Set OAuth credentials in GitHub repo secrets |
 | Ansible provisioning complete | SSH into nodes, verify Docker/Tailscale/GlusterFS/Portainer | Re-run `ansible-playbook` |
 | Portainer running | `curl -s http://localhost:9000/api/system/status` returns HTTP 200 | Re-run Ansible `portainer_bootstrap` role |
-| `PORTAINER_ADMIN_PASSWORD` set | `echo $PORTAINER_ADMIN_PASSWORD` is non-empty | `export PORTAINER_ADMIN_PASSWORD='...'` (bcrypt-hashed by Ansible and written to `/stacks/management` during bootstrap) |
+| `PORTAINER_ADMIN_PASSWORD` set | `echo $PORTAINER_ADMIN_PASSWORD` is non-empty | `export PORTAINER_ADMIN_PASSWORD='...'` (its bcrypt hash is generated once by Ansible, written to `/stacks/management`, and reused while it verifies) |
 | Tailscale mesh active | `tailscale status` on each node shows 3 peers | `tailscale up --authkey=...` |
 | GlusterFS mounted | `df -h /mnt/swarm-shared` on OCI nodes | `mount -t glusterfs localhost:/swarm_data /mnt/swarm-shared` |
 | Config files synced | `ls /mnt/swarm-shared/auth/authelia/config/configuration.yml` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` |
@@ -59,20 +59,21 @@ Unless noted otherwise, direct CLI examples below assume you are on the primary 
 
 ### Step 0: Management Stack (Ansible)
 
-The management stack (Portainer + Homarr) is deployed automatically by Ansible during Phase 6 of provisioning, with the trusted compose staged onto the primary manager before deploy. If you need to deploy it manually in break-glass mode, either rely on the rendered `/opt/stacks/management/.env` or pass every required variable explicitly:
+The management stack (Portainer + Homarr) is deployed automatically by Ansible during Phase 6 of provisioning, with the trusted compose staged onto the primary manager before deploy. Phase 6 passes exactly the variables listed in `stacks/management/.env.tmpl` (the same set the Infisical Agent renders) and fails before touching the host if any of them is empty. If you need to deploy it manually in break-glass mode, either rely on the rendered `/opt/stacks/management/.env` or pass all five compose variables explicitly:
 
 ```bash
-# Deploy the management stack directly
-BASE_DOMAIN=example.com HOMARR_SECRET_KEY="your-key" TZ=Etc/UTC \
+# Deploy the management stack directly (all five variables are required)
+BASE_DOMAIN=example.com TZ=Etc/UTC \
+  HOMARR_SECRET_KEY="your-key" HOMARR_DB_PASS="your-db-pass" \
   PORTAINER_ADMIN_PASSWORD_HASH='$2b$12$...' \
   docker stack deploy -c /opt/stacks/management/docker-compose.yml management
 ```
 
-> **Note:** `PORTAINER_ADMIN_PASSWORD_HASH` must be a valid bcrypt hash. Generate one with:
+> **Note:** `PORTAINER_ADMIN_PASSWORD_HASH` must be a valid bcrypt hash. Use the value stored in Infisical `/stacks/management`: Phase 6 reuses it while it verifies against `PORTAINER_ADMIN_PASSWORD`, so a fresh hash would only change the `portainer-server` spec and restart it. Only if none is stored, generate one with:
 > ```bash
 > htpasswd -nbB '' 'your-password' | cut -d: -f2
 > ```
-> The Ansible playbook generates this automatically from `PORTAINER_ADMIN_PASSWORD`.
+> Portainer applies the hash only when it creates the admin user on an empty database.
 
 **Verify:**
 ```bash
@@ -465,6 +466,68 @@ docker stack deploy -c /opt/stacks/<stack>/docker-compose.yml <stack>
 git -C stacks checkout main -- <stack>/docker-compose.yml
 ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
+
+## Reset or Restore Portainer
+
+Phase 6 never deletes Portainer data on its own. If Portainer stays unhealthy after the deploy, the run fails with the Swarm task states and the message `No stack, service or volume was removed`. First look on the primary manager (`app-worker-1`) over SSH: `docker service ps management_portainer-server --no-trunc` and `docker service logs management_portainer-server --tail 100`. Keep that output private; it can contain webhook IDs. Many faults (an OOM loop, a bad image) are fixed by a stacks-repo change plus a normal Phase 6 run, which redeploys over the existing data.
+
+### When to reset
+
+Reset only when the database itself is unrecoverable, for example a crash loop on database migration or corruption. A reset rebuilds Portainer from an empty database. It loses the Git-backed stacks, webhooks, license, agent endpoint and API tokens until they are recreated below.
+
+The reset is local-only. The orchestrator passes no extra-vars to `ansible-playbook`, so it can never trigger one.
+
+### Run the reset
+
+From the repository root, with a valid SSH certificate and `INFISICAL_PROJECT_ID` exported, run Phase 6 with the same nested `infisical run` as `.github/scripts/stages/ansible_run.sh`:
+
+```bash
+ANSIBLE_ROLES_PATH=ansible/roles \
+  infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/infrastructure -- \
+  infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/stacks/management -- \
+  ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml \
+    --tags phase6_portainer -e portainer_force_reset=true
+```
+
+On the primary manager the role then:
+
+1. Checks that the `management_portainer_db` volume exists. If it does not, it reports `nothing to reset` and deploys normally.
+2. Removes only the `management_portainer-server` service. `homarr`, `homarr-db` and `portainer-agent` keep running.
+3. Waits until no container references the volume.
+4. Writes `/mnt/app_data/backups/portainer/management_portainer_db-<YYYYmmddTHHMMSSZ>.tar.gz`. The directory is `root:root` `0700` and the file `root:root` `0600`, because the database holds stack environment values, the admin hash and API token digests. The archive is on the block volume, so the daily OCI backups cover it.
+5. Lists the archive with `tar -tzf`, and only then runs `docker volume rm management_portainer_db`.
+6. Deploys the stack normally. `portainer-server` initializes an empty database with the admin hash from `/stacks/management` and the role creates the `primary` agent endpoint. The stored API key now gets 401, so the key rotates and is written to `/management`.
+
+If any step up to the archive check fails, the role stops, the volume stays in place, and re-running Phase 6 without the flag recreates `portainer-server` on the existing data.
+
+After a successful reset, recreate the Terraform-managed objects (stacks, webhooks and the `/deployments` `WEBHOOK_URL_*` secrets, license):
+
+```bash
+terraform -chdir=terraform/portainer-root apply
+```
+
+Review the plan before applying: it should recreate the stacks that no longer exist in Portainer. Reset archives are not pruned automatically; delete old ones by hand.
+
+### Restore an archive
+
+On the primary manager (`app-worker-1`), as root:
+
+```bash
+# Stop Portainer and wait until no container uses its volume
+docker service rm management_portainer-server
+while [ -n "$(docker ps -a --filter volume=management_portainer_db -q)" ]; do sleep 5; done
+
+# Replace the current (post-reset) database with the archived one
+docker volume rm management_portainer_db
+docker volume create management_portainer_db
+tar -xzf /mnt/app_data/backups/portainer/management_portainer_db-<YYYYmmddTHHMMSSZ>.tar.gz \
+  -C "$(docker volume inspect --format '{{.Mountpoint}}' management_portainer_db)"
+```
+
+Then, from the repository root:
+
+1. Re-run Phase 6 **without** `-e portainer_force_reset=true` (same command as above). It recreates `portainer-server` on the restored data. The restored database keeps the admin password it had when it was archived, and an API key that no longer verifies is rotated again.
+2. Re-apply `terraform -chdir=terraform/portainer-root apply`, because webhook IDs created after the reset differ from the restored ones.
 
 ## Troubleshooting
 

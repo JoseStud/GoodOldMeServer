@@ -12,7 +12,7 @@ All stacks run on a 3-manager Docker Swarm cluster:
 | OCI Worker 2 | OCI (A1.Flex, 2 OCPU, 12 GB) | Manager + workloads | `location=cloud` |
 | GCP Witness | GCP (e2-micro, 0.25 vCPU, 1 GB) | Manager (quorum only) | `role=witness` |
 
-Most user-facing and stateful workloads are constrained to `node.labels.location == cloud` (OCI nodes). Exceptions are the manager-scoped `socket-proxy` and `portainer-server`, plus the global `portainer-agent`, `promtail`, and `node-exporter`.
+Most user-facing and stateful workloads are constrained to `node.labels.location == cloud` (OCI nodes). Exceptions are the manager-scoped `socket-proxy`, plus the global `portainer-agent`, `promtail`, and `node-exporter`. `portainer-server` is pinned to `app-worker-1`, the primary manager where Ansible Phase 6 runs and where its node-local data volume lives.
 
 ## Stack Overview
 
@@ -20,7 +20,7 @@ Most user-facing and stateful workloads are constrained to `node.labels.location
 |-------|----------|------------|------------|
 | **gateway** | traefik, socket-proxy | `traefik`: `location == cloud` (replicas: 2); `socket-proxy`: `node.role == manager` | — |
 | **auth** | authelia, authelia-db | `location == cloud` | gateway |
-| **management** | homarr, homarr-db, portainer-server, portainer-agent | `location == cloud` (homarr); `homarr-db`: `node.hostname == app-worker-1`; `node.role == manager` (server); global (agent) | — (bootstrapped by Ansible Phase 6) |
+| **management** | homarr, homarr-db, portainer-server, portainer-agent | `location == cloud` (homarr); `homarr-db`: `node.hostname == app-worker-1`; `portainer-server`: `location == cloud` + `node.hostname == app-worker-1`; global (agent) | — (bootstrapped by Ansible Phase 6) |
 | **network** | vaultwarden, vaultwarden-db, pihole-1, pihole-2, orbital-sync | `location == cloud`; `vaultwarden-db`: `node.hostname == app-worker-2` | gateway, auth |
 | **observability** | prometheus, loki, promtail, node-exporter, grafana, grafana-db, alertmanager | `location == cloud` (stateful), global (promtail, node-exporter); `loki`: `node.hostname == app-worker-1`; `grafana-db`: `node.hostname == app-worker-2` | gateway, auth |
 | **ai-interface** | open-webui, open-webui-db, openclaw | `location == cloud`; `open-webui-db`: `node.hostname == app-worker-2` | gateway, auth |
