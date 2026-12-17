@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 
+# Operator-run break-glass tool for public SSH to the OCI workers; the
+# orchestrator never invokes it (automated SSH goes over Tailscale only).
+# See "SSH break-glass" in docs/network-architecture.md.
+# Usage: bash .github/scripts/stages/network_policy_revoke_ssh.sh, then queue and
+# confirm an infra run, which destroys the gateway-nsg TCP 22 rules.
+
 set -euo pipefail
 
 source .github/scripts/lib/workflow_common.sh

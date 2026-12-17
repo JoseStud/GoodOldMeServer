@@ -10,12 +10,6 @@ source .github/scripts/lib/workflow_common.sh
 ANSIBLE_TAGS="${ANSIBLE_TAGS:-}"
 TAILSCALE_PEER_WAIT_SECONDS="${TAILSCALE_PEER_WAIT_SECONDS:-300}"
 TAILSCALE_PEER_POLL_INTERVAL="${TAILSCALE_PEER_POLL_INTERVAL:-15}"
-RUN_INFRA_APPLY="${RUN_INFRA_APPLY:-false}"
-PREFER_TAILSCALE_SSH="${PREFER_TAILSCALE_SSH:-false}"
-
-if [[ "${RUN_INFRA_APPLY}" != "true" ]]; then
-  PREFER_TAILSCALE_SSH="true"
-fi
 
 emit_tailscale_debug_state() {
   local hostname="${1:-}"
@@ -34,11 +28,13 @@ emit_tailscale_debug_state() {
   fi
 }
 
-# For non-IP ansible_host values (e.g. Tailscale MagicDNS short names), resolve
-# the peer's Tailscale IP via 'tailscale ip' and patch the inventory in-place.
-# MagicDNS short-name resolution is unreliable on CI runners; querying the
-# Tailscale daemon directly avoids DNS entirely and works as soon as the peer
-# joins the tailnet.
+# Tailscale is the only SSH transport: public TCP 22 is closed on every node.
+# Every oci-node-N alias and every non-IP ansible_host value (e.g. the witness's
+# Tailscale MagicDNS short name) is resolved to the peer's Tailscale IP via
+# 'tailscale ip' and patched into the inventory in-place, on every run. There is
+# no public-IPv4 fallback. MagicDNS short-name resolution is unreliable on CI
+# runners; querying the Tailscale daemon directly avoids DNS entirely and works
+# as soon as the peer joins the tailnet.
 patch_tailscale_hostnames() {
   local inventory_file="$1"
 
@@ -57,23 +53,21 @@ patch_tailscale_hostnames() {
       | sort -u
   )
 
-  if [[ "${PREFER_TAILSCALE_SSH}" == "true" ]]; then
-    echo "Tailscale priority mode enabled (infra apply skipped)."
-    # Include OCI aliases even when ansible_host still contains IPv4 literals.
-    local -a oci_aliases
-    local alias
-    mapfile -t oci_aliases < <(
-      grep -E '^[[:space:]]{4}oci-node-[0-9]+:' "$inventory_file" \
-        | sed -E 's/^[[:space:]]+([^:]+):/\1/' \
-        | sort -u
-    )
+  # Include OCI aliases even though ansible_host still holds the public IPv4
+  # placeholder from the rendered inventory.
+  local -a oci_aliases
+  local alias
+  mapfile -t oci_aliases < <(
+    grep -E '^[[:space:]]{4}oci-node-[0-9]+:' "$inventory_file" \
+      | sed -E 's/^[[:space:]]+([^:]+):/\1/' \
+      | sort -u
+  )
 
-    for alias in "${oci_aliases[@]}"; do
-      if ! printf '%s\n' "${hostnames[@]}" | grep -qx -- "${alias}"; then
-        hostnames+=("${alias}")
-      fi
-    done
-  fi
+  for alias in "${oci_aliases[@]}"; do
+    if ! grep -qx -- "${alias}" < <(printf '%s\n' "${hostnames[@]}"); then
+      hostnames+=("${alias}")
+    fi
+  done
 
   if [[ ${#hostnames[@]} -eq 0 ]]; then
     return 0
@@ -109,9 +103,8 @@ patch_tailscale_hostnames() {
     host_elapsed=0
 
     lookup_candidates=("$hostname")
-    # OCI migration fallback: inventory now uses oci-node-N. If a node is still
-    # registered in Tailscale with its legacy hostname (app-worker-N), probe it
-    # before failing.
+    # OCI nodes enroll as app-worker-N (first-boot cloud-init --hostname); the
+    # inventory alias is oci-node-N, so probe both before failing.
     if [[ "$hostname" =~ ^oci-node-([0-9]+)$ ]]; then
       lookup_candidates+=("app-worker-${BASH_REMATCH[1]}")
     fi
@@ -132,11 +125,11 @@ patch_tailscale_hostnames() {
     done
 
     if [[ -z "$ts_ip" ]]; then
-      echo "ERROR: Tailscale peer '$hostname' not found after ${TAILSCALE_PEER_WAIT_SECONDS}s." >&2
+      echo "ERROR: Tailscale peer '$hostname' not found after ${TAILSCALE_PEER_WAIT_SECONDS}s. There is no public-IPv4 SSH fallback." >&2
       emit_tailscale_debug_state "$hostname"
-      echo "Ensure cloud-init completed on the node and that TAILSCALE_AUTH_KEY in Infisical is a valid reusable key." >&2
-      echo "If your tailnet policy requires tag-based SSH (for example dst=tag:server), make sure the auth key is allowed to advertise that tag and the startup script still uses --advertise-tags accordingly." >&2
-      echo "If the witness startup script changed, remember that GCE startup scripts rerun on boot, not immediately on metadata update; reboot or recreate the instance to pick up the change." >&2
+      echo "Nodes join the tailnet at first boot (OCI cloud-init runcmd, witness startup script) with a single-use tag:server enrollment key that expires one hour after Terraform creates it." >&2
+      echo "Check the node's first-boot log (OCI: /var/log/cloud-init-output.log; witness: journalctl -u google-startup-scripts) for 'Failed to authenticate'. An instance created more than an hour after its key needs the instance and its tailscale_tailnet_key replaced in the same run (docs/terraform/oci.md)." >&2
+      echo "Also confirm the tailnet policy lets tag:ci reach tag:server over Tailscale SSH. If the node cannot rejoin, use the SSH break-glass ladder in docs/network-architecture.md." >&2
       return 1
     fi
 

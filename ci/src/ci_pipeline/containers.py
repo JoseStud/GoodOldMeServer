@@ -77,7 +77,7 @@ def network_container(
 ) -> dagger.Container:
     """Alpine container with curl, jq, yq, python3, netcat, bash, git.
 
-    Used by: preflight-network-access, network-policy-sync.
+    Used by: cloudflare-dns-sync.
     """
     ctr = base_container(client, jq_version=jq_version, jq_sha256=jq_sha256)
     ctr = ctr.with_exec(["apk", "add", "--no-cache", "python3", "netcat-openbsd"])
