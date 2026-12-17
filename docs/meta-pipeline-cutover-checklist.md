@@ -72,9 +72,9 @@ Stacks deployments are triggered by updating the submodule pointer in the infra 
 |------|-------------|-------|-------|----------|
 | `infisical_project_id` (Terraform var) | Required | Platform | Must match GitHub `INFISICAL_PROJECT_ID`. | [ ] |
 | `portainer_endpoint_id` | Optional | Platform | Defaults to `1` when omitted. | [ ] |
-| `repository_url` / `repository_reference` | Optional | Platform | Needed only for non-default git source/ref. | [ ] |
+| `repository_url` / `repository_reference` | Optional | Platform | Needed only for non-default git source/ref. `repository_reference` defaults to `refs/heads/deploy`, which the orchestrator's stacks-deploy-ref stage keeps at the trusted `stacks_sha`; do not override it in the workspace. | [ ] |
 | `git_username` / `git_password` | Optional | Security | Needed only for private stacks repo auth. | [ ] |
-| `stacks_manifest_url` / `stacks_manifest_token` | Optional | Security | Needed only for private manifest endpoint. | [ ] |
+| `stacks_manifest_path` | Optional | Platform | Defaults to `stacks/stacks.yaml` in the checkout (pinned to `stacks_sha` by portainer-apply); the manifest is never fetched over HTTP. Delete any leftover `stacks_sha` or manifest URL/token workspace variables: they are no longer declared. | [ ] |
 | Infisical provider auth variables | Required | Security | For example `INFISICAL_TOKEN`. | [ ] |
 | Terraform execution can reach `PORTAINER_API_URL` | Required | Platform | Validate reachability before apply. | [ ] |
 | Workspace `operations=false` | Required | Platform | Portainer workspace runs local Terraform CLI apply path. | [ ] |

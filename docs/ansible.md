@@ -326,7 +326,7 @@ The import's `when: inventory_hostname == groups['oci_nodes'][0]` is copied onto
 3. Mirror the verified controller checkout to `/opt/stacks` with deletion enabled while preserving rendered `.env` files
 4. Render `/etc/infisical/runtime-sync.env` with the Universal Auth client id/client secret and project metadata
 5. Render `/etc/infisical/agent.yaml` from `stacks/infisical-agent.yaml`
-6. Install `/usr/local/bin/portainer-stack-webhook`, `/usr/local/bin/auth-users-database-sync`, and `/usr/local/bin/observability-alertmanager-sync`
+6. Install `/usr/local/bin/portainer-stack-webhook`, `/usr/local/bin/auth-users-database-sync`, and `/usr/local/bin/observability-alertmanager-sync`. Like every Portainer webhook, `portainer-stack-webhook` redeploys the stack's compose file from the commit at `refs/heads/deploy` in the stacks repo, the last trusted `STACKS_SHA` an orchestrator run advanced it to, so it matches the configs mirrored to `/opt/stacks`
 7. Install and enable `infisical-agent.service`
 8. Start or restart the agent when package/config/helper changes land
 

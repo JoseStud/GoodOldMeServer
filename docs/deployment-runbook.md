@@ -348,7 +348,7 @@ Every stack is linked to the `JoseStud/stacks` Git repository in Portainer with 
 
 1. Push stacks changes to the stacks repo `main` (triggers `stacks-ci.yml` for validation).
 2. Update the stacks submodule pointer in the infra repo and push to `main`.
-3. Infra `orchestrator.yml` detects the stacks gitlink change and runs a full reconcile: it waits for trusted `stacks_sha` checks before preflight mutations, validates secrets, runs `phase7_runtime_sync`, runs `sync-configs`, runs `terraform/portainer-root apply` with the trusted `stacks_sha` selecting the fetched `stacks.yaml`, then redeploys every Portainer-managed stack from Portainer's configured `repository_reference`.
+3. Infra `orchestrator.yml` detects the stacks gitlink change and runs a full reconcile: it waits for trusted `stacks_sha` checks before preflight mutations, validates secrets, runs `phase7_runtime_sync`, runs `sync-configs`, moves `refs/heads/deploy` in the stacks repo to the trusted `stacks_sha` (`stacks-deploy-ref`), runs `terraform/portainer-root apply` against `stacks/stacks.yaml` checked out at that SHA, then redeploys every Portainer-managed stack. Every stack deploys from `refs/heads/deploy`, so the redeploy pulls exactly the trusted commit, and the redeploy stage refuses to fire any webhook unless `refs/heads/deploy` equals `stacks_sha`.
 
    What the two Ansible runs of a bump change on the hosts:
 
@@ -377,6 +377,8 @@ WEBHOOK_URLS="<url1>,<url2>,<url3>" ./scripts/portainer-webhook.sh
 
 > No API key or `ENDPOINT_ID` needed — each webhook URL is natively bound to one specific stack in Portainer. Webhook traffic reaches Portainer over the Tailscale mesh (no public Traefik route).
 
+> Every webhook, manual or automated (including the runtime agent's `/usr/local/bin/portainer-stack-webhook` helper), redeploys the compose file from the commit at `refs/heads/deploy` in `JoseStud/stacks`, which is the last trusted `stacks_sha` an orchestrator run advanced it to. A newer commit on stacks `main` is not deployed until an orchestrator run trusts it.
+
 ### Via CLI (direct Swarm commands)
 
 You can still deploy directly with the Docker CLI when needed:
@@ -402,7 +404,21 @@ Stacks are now managed declaratively via the `portainer` Terraform module. To ad
 
 The webhook URL is written to Infisical `/deployments` as `WEBHOOK_URL_<STACK_NAME>` and appended to the combined `PORTAINER_WEBHOOK_URLS` secret.
 
-If `terraform/portainer-root apply` runs with `stacks_sha` set, Terraform uses that SHA to fetch `stacks.yaml` while Portainer still tracks its configured `repository_reference` (default `refs/heads/main`). On infra-repo push runs, the orchestrator resolves `HEAD:stacks`, mirrors that trusted checkout to `/opt/stacks`, and uses the same SHA to select the manifest consumed during the Portainer apply. Subsequent webhook redeploys follow Portainer's configured Git ref, not an immutable commit pin.
+Portainer stacks track `repository_reference`, which defaults to `refs/heads/deploy`. Only automation moves that branch: after `stacks-sha-trust` passes, the orchestrator's `stacks-deploy-ref` stage force-moves it to the trusted `stacks_sha` (forwards on a gitlink bump, backwards on a gitlink revert) with a GitHub App installed only on the stacks repo (`STACKS_DEPLOY_APP_ID` and `STACKS_DEPLOY_APP_PRIVATE_KEY` in Infisical `/management`), then reads it back. Terraform reads `stacks.yaml` from the local `stacks` checkout (`portainer-apply` checks out `stacks_sha` first), never over HTTP. So the manifest, `/opt/stacks`, the GlusterFS configs and every webhook redeploy come from the same trusted commit.
+
+The plan fails, instead of destroying stacks, when the manifest is missing or unparsable, is not `version: 1`, has no `portainer_managed` stack, has a managed stack with a blank `compose_path`, or has a managed stack without an env map in `terraform/portainer/main.tf`.
+
+**Break-glass (local apply or a manual `deploy` move):**
+
+- A local `terraform -chdir=terraform/portainer-root apply` reads your local `stacks/stacks.yaml` and points stacks at `refs/heads/deploy`. Put the submodule at the `deploy` commit first, otherwise a stack whose compose file is not yet at `deploy` fails to create:
+
+  ```bash
+  git -C stacks fetch origin deploy && git -C stacks checkout FETCH_HEAD
+  ```
+
+- `stacks_sha` and the old manifest URL/token variables no longer exist; passing them is an undeclared-variable error. `stacks_manifest_path` optionally points at another `stacks.yaml`.
+- A ruleset lets only that GitHub App update `refs/heads/deploy`. To move it by hand, mint an installation token for the App, or temporarily edit the ruleset and restore it afterwards. Normally rerun the orchestrator instead (`workflow_dispatch` with `force_health_redeploy: true`): it moves `deploy` back to the trusted `HEAD:stacks`.
+- To deploy from `main` again without reverting the code: `terraform -chdir=terraform/portainer-root apply -var repository_reference=refs/heads/main`. Each stack is updated in place; webhooks and `WEBHOOK_URL_*` values stay the same.
 
 ### Updating Secrets
 

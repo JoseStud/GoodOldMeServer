@@ -165,6 +165,8 @@ For direct-deploy and break-glass workflows, the Infisical Agent renders host-si
 
 For Portainer-managed stacks, Terraform injects the same values into the Portainer stack definition via `portainer_stack.env`. Portainer does not read the host-rendered `/opt/stacks/<stack>/.env` files during normal GitOps redeploys.
 
+Portainer pulls compose files from the stacks repo at `refs/heads/deploy`, not `main`. The orchestrator moves that branch to the trusted `stacks_sha` (the infra repo's `stacks` gitlink) once it passes `stacks-sha-trust`, so a commit on stacks `main` reaches Portainer only through a gitlink bump. Terraform reads `stacks/stacks.yaml` from the checkout pinned to the same SHA, and refuses to plan when it is missing, not `version: 1`, lists no `portainer_managed` stack, or has a managed stack with a blank `compose_path` or no env map.
+
 Per-stack secrets are in their own Infisical paths:
 
 | Stack | Template | Infisical Path | Stack-Specific Variables |
@@ -210,6 +212,6 @@ ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform
 4. If the stack needs config files, add them under `stacks/<name>/config/` and add a sync task to `ansible/roles/glusterfs/tasks/sync-configs.yml`
 5. Register the stack in `stacks/infisical-agent.yaml` so host-sync-only template changes can update the runtime path
 6. Run `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` to converge `/opt/stacks` and the agent config
-7. If the stack is Portainer-managed, add its env mapping in `terraform/portainer/main.tf` so Portainer receives the required compose variables from Infisical
-8. Deploy: use direct `docker stack deploy` only for non-Portainer-managed stacks; otherwise let the normal Terraform + Portainer webhook automation own the deploy path
+7. If the stack is Portainer-managed, add its env mapping in `terraform/portainer/main.tf` so Portainer receives the required compose variables from Infisical. Without it the Portainer plan fails ("Every Portainer-managed stack in stacks.yaml must have a corresponding env map")
+8. Deploy: use direct `docker stack deploy` only for non-Portainer-managed stacks; otherwise bump the `stacks` gitlink in this repo and let the orchestrator move `refs/heads/deploy` and run Terraform + the Portainer webhooks
 9. Update this document and the [Deployment Runbook](deployment-runbook.md)
