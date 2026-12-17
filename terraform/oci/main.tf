@@ -35,14 +35,25 @@ variable "oci_image_ocid" {
   }
 }
 
+variable "tailscale_auth_keys" {
+  description = "Single-use, pre-authorized tag:server Tailscale auth keys, one per worker in instance order, used by first-boot cloud-init to join the tailnet"
+  type        = list(string)
+  sensitive   = true
+
+  validation {
+    condition     = length(var.tailscale_auth_keys) == 2
+    error_message = "tailscale_auth_keys must hold exactly one key per worker (2)."
+  }
+}
+
 variable "ssh_enabled" {
-  description = "Whether SSH ingress should be managed for OCI worker instances"
+  description = "Whether public SSH ingress is open for OCI worker instances (operator break-glass only)"
   type        = bool
   default     = true
 }
 
 variable "ssh_allowed_cidrs" {
-  description = "IPv4 CIDR blocks allowed to SSH into instances (restrict to deterministic runner egress)"
+  description = "IPv4 CIDR blocks allowed to SSH into instances during an operator break-glass window (narrow /32s)"
   type        = list(string)
 
   validation {
@@ -127,6 +138,9 @@ resource "oci_core_instance" "app_worker" {
     nsg_ids          = [oci_core_network_security_group.gateway_nsg.id]
   }
 
+  # First boot only (cloud-init runcmd runs once per instance): trust the SSH CA,
+  # then join the tailnet with this worker's single-use key. runcmd is executed
+  # by /bin/sh, so the Tailscale steps stay POSIX.
   metadata = {
     user_data = base64encode(<<-EOF
       #cloud-config
@@ -134,6 +148,33 @@ resource "oci_core_instance" "app_worker" {
         - echo '${var.ssh_ca_public_key}' > /etc/ssh/trusted-user-ca-keys.pem
         - echo 'TrustedUserCAKeys /etc/ssh/trusted-user-ca-keys.pem' >> /etc/ssh/sshd_config
         - systemctl restart sshd
+        - |
+          if ! command -v tailscale >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              if curl -fsSL --ipv4 -o /tmp/tailscale-install.sh https://tailscale.com/install.sh && sh /tmp/tailscale-install.sh; then
+                break
+              fi
+              if [ "$${attempt}" -eq 3 ]; then
+                echo "Failed to install Tailscale after $${attempt} attempts" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+          fi
+        - systemctl enable --now tailscaled
+        - timeout 60 sh -c 'until systemctl is-active --quiet tailscaled && [ -S /run/tailscale/tailscaled.sock ]; do sleep 2; done'
+        - |
+          for attempt in 1 2 3; do
+            if tailscale up --authkey='${var.tailscale_auth_keys[count.index]}' --ssh --hostname=app-worker-${count.index + 1} --advertise-tags=tag:server --accept-dns=false --timeout=120s; then
+              break
+            fi
+            if [ "$${attempt}" -eq 3 ]; then
+              echo "Failed to authenticate app-worker-${count.index + 1} with Tailscale after $${attempt} attempts" >&2
+              exit 1
+            fi
+            systemctl restart tailscaled || true
+            sleep 10
+          done
     EOF
     )
   }
@@ -144,6 +185,15 @@ resource "oci_core_instance" "app_worker" {
     source_type             = "image"
     source_id               = var.oci_image_ocid
     boot_volume_size_in_gbs = 50
+  }
+
+  # MANDATORY: the oracle/oci provider forces replacement when metadata
+  # (user_data, ssh_authorized_keys) changes, and replacing a worker deletes its
+  # boot volume and breaks the GlusterFS bricks addressed by its Tailscale IP.
+  # Existing workers keep the user_data they booted with. To rebuild a worker on
+  # purpose, replace the instance and its key in one run (docs/terraform/oci.md).
+  lifecycle {
+    ignore_changes = [metadata]
   }
 }
 
@@ -186,6 +236,20 @@ resource "oci_core_network_security_group_security_rule" "gateway_https" {
   }
 }
 
+# Outbound traffic (package mirrors, Tailscale coordination/DERP, ACME, ...) is
+# allowed here as well as in the default security list, so egress never
+# depends on a single resource.
+resource "oci_core_network_security_group_security_rule" "gateway_egress_all" {
+  network_security_group_id = oci_core_network_security_group.gateway_nsg.id
+  direction                 = "EGRESS"
+  protocol                  = "all"
+  destination               = "0.0.0.0/0"
+  destination_type          = "CIDR_BLOCK"
+  description               = "All egress, independent of the VCN default security list"
+}
+
+# Operator break-glass only: rules exist while network_access_policy.oci_ssh is
+# enabled for specific /32s. Automated SSH goes over Tailscale.
 resource "oci_core_network_security_group_security_rule" "ssh" {
   for_each                  = toset(nonsensitive(var.ssh_enabled) ? nonsensitive(var.ssh_allowed_cidrs) : [])
   network_security_group_id = oci_core_network_security_group.gateway_nsg.id
@@ -200,6 +264,53 @@ resource "oci_core_network_security_group_security_rule" "ssh" {
       min = 22
     }
   }
+}
+
+# ──────────────────────────────────────────────
+# VCN Default Security List
+# ──────────────────────────────────────────────
+
+# dmz-subnet sets no security_list_ids, so the VCN default security list applies
+# to every worker VNIC in addition to gateway-nsg. Managing it here drops the
+# stock TCP 22 from 0.0.0.0/0 rule. Never delete this resource to change the
+# posture: edit its rules instead (docs/terraform/oci.md).
+resource "oci_core_default_security_list" "default_sl" {
+  manage_default_resource_id = oci_core_vcn.main_vcn.default_security_list_id
+  freeform_tags              = local.common_tags
+
+  egress_security_rules {
+    destination      = "0.0.0.0/0"
+    destination_type = "CIDR_BLOCK"
+    protocol         = "all"
+    stateless        = false
+  }
+
+  # Path MTU discovery (fragmentation needed) from anywhere.
+  ingress_security_rules {
+    protocol    = "1" # ICMP
+    source      = "0.0.0.0/0"
+    source_type = "CIDR_BLOCK"
+    stateless   = false
+
+    icmp_options {
+      type = 3
+      code = 4
+    }
+  }
+
+  # Destination unreachable from inside the VCN.
+  ingress_security_rules {
+    protocol    = "1" # ICMP
+    source      = "10.0.0.0/16"
+    source_type = "CIDR_BLOCK"
+    stateless   = false
+
+    icmp_options {
+      type = 3
+    }
+  }
+
+  depends_on = [oci_core_network_security_group_security_rule.gateway_egress_all]
 }
 
 # ──────────────────────────────────────────────

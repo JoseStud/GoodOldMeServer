@@ -2,12 +2,13 @@ plugin: cloud.terraform.terraform_provider
 project_path: ../../terraform/infra
 # Local/operator inventory source. CI pipelines render a deterministic
 # inventory artifact from Terraform Cloud outputs (inventory-ci.yml).
+# Public TCP 22 is closed on every node: run it from a machine on the tailnet.
 inventory_hostname:
   - public_ip
 groups:
   oci_nodes: "'oci' in provider"
   gcp_witness: "'google' in provider"
 compose:
-  # OCI nodes use public IPv4
-  ansible_host: public_ip | default(witness_tailscale_hostname, true)
+  # Tailscale machine names (MagicDNS): app-worker-N for OCI, swarm-witness for GCP
+  ansible_host: "display_name if 'oci' in provider else (witness_tailscale_hostname | default('swarm-witness', true))"
   ansible_user: "'ubuntu' if 'oci' in provider else 'debian'"
