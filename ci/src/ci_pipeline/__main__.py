@@ -141,7 +141,7 @@ async def run_pipeline() -> None:
         # ── Layer 4: Portainer ────────────────────────────────────
         # post-bootstrap-secret-check, then parallel:
         #   portainer-api-preflight + config-sync (subprocess)
-        # then: portainer-apply-debug, portainer-apply,
+        # then: stacks-deploy-ref, portainer-apply-debug, portainer-apply,
         # then health-gated-redeploy
 
         if run_portainer_apply:
@@ -168,6 +168,17 @@ async def run_pipeline() -> None:
                 network_access_policy_json=network_access_policy_json,
                 run_portainer=run_portainer_apply,
                 run_health=run_health_redeploy,
+                proxy=proxy,
+            )
+
+        # stacks-deploy-ref: move refs/heads/deploy (what every Portainer
+        # stack deploys from) to the trusted STACKS_SHA before Portainer
+        # reads compose. Hosts are already on that SHA (runtime/config sync).
+        if run_portainer_apply or run_health_redeploy:
+            await portainer.stacks_deploy_ref(
+                client,
+                source_dir=source_dir,
+                stacks_sha=stacks_sha,
                 proxy=proxy,
             )
 

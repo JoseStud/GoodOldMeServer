@@ -1,5 +1,6 @@
 """Portainer stages: post-bootstrap-secret-check, portainer-api-preflight,
-portainer-apply-debug, portainer-apply, config-sync, health-gated-redeploy.
+stacks-deploy-ref, portainer-apply-debug, portainer-apply, config-sync,
+health-gated-redeploy.
 """
 
 from __future__ import annotations
@@ -66,9 +67,10 @@ def _portainer_terraform_container(
         )
     )
 
+    # portainer_apply.sh checks out STACKS_SHA so the module reads the
+    # trusted stacks.yaml from disk; no TF_VAR_stacks_sha any more.
     if stacks_sha:
         ctr = ctr.with_env_variable("STACKS_SHA", stacks_sha)
-        ctr = ctr.with_env_variable("TF_VAR_stacks_sha", stacks_sha)
 
     for var in (
         "TFC_ORGANIZATION",
@@ -165,6 +167,51 @@ async def portainer_api_preflight(
         .stdout()
     )
     print(f"portainer-api-preflight: {output.strip()}")
+
+
+async def stacks_deploy_ref(
+    client: dagger.Client,
+    *,
+    source_dir: dagger.Directory,
+    stacks_sha: str = "",
+    proxy: TailscaleProxy | None = None,
+) -> None:
+    """Move refs/heads/deploy in the stacks repo to the trusted STACKS_SHA.
+
+    Every Portainer stack deploys from that ref, so this runs after
+    stacks-sha-trust and sync-configs and before Portainer reads compose
+    (portainer-apply, health-gated-redeploy). Read-only under SHADOW_MODE.
+    """
+    if not stacks_sha:
+        print("stacks-deploy-ref: skipped (no stacks_sha)")
+        return
+
+    ctr = container_from_profile(client, "infisical")
+    ctr = (
+        ctr
+        .with_mounted_directory("/work", source_dir)
+        .with_workdir("/work")
+        .with_env_variable(
+            "SHADOW_MODE", os.environ.get("SHADOW_MODE", "false")
+        )
+    )
+    ctr = _wire_infisical(ctr, client)
+
+    if proxy:
+        ctr = proxy.bind(ctr)
+
+    # openssl signs the GitHub App JWT.
+    ctr = ctr.with_exec(["apk", "add", "--no-cache", "openssl"])
+
+    output = await (
+        ctr
+        .with_exec([
+            "bash", ".github/scripts/stacks/advance_stacks_deploy_ref.sh",
+            stacks_sha,
+        ])
+        .stdout()
+    )
+    print(f"stacks-deploy-ref: {output.strip()}")
 
 
 async def portainer_apply_debug(
