@@ -100,6 +100,7 @@ fi
 if [[ "${RUN_ANSIBLE}" == "true" ]]; then
   validate_value_secret /infrastructure TAILSCALE_AUTH_KEY
   validate_value_secret /stacks/management HOMARR_SECRET_KEY
+  validate_value_secret /stacks/management HOMARR_DB_PASS
   validate_value_secret /stacks/management PORTAINER_ADMIN_PASSWORD
 fi
 
