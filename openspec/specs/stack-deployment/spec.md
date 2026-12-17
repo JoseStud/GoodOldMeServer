@@ -9,9 +9,9 @@ Converge the Portainer-managed Docker Swarm stacks declared in the stacks reposi
 The Portainer module and the health-gated redeploy SHALL consume a stacks.yaml whose `stacks` map is keyed by stack name, each entry carrying `compose_path`, `portainer_managed`, `depends_on` and optionally `healthcheck_url`, `healthcheck_expected_status` and `healthcheck_timeout_seconds`. Only entries with `portainer_managed: true` SHALL be treated as Portainer-managed; an entry without the key SHALL be treated as not managed.
 
 #### Scenario: Ansible-owned stack is excluded
-- **WHEN** stacks.yaml declares `management` with `portainer_managed: false` and gateway, auth, network, observability, ai-interface, home-dashboard, uptime and cloud with `portainer_managed: true`
-- **THEN** Terraform manages a Portainer stack only for the eight managed entries
-- **AND** the health-gated redeploy triggers webhooks only for those eight stacks
+- **WHEN** stacks.yaml declares `management` with `portainer_managed: false` and gateway, auth, network, observability, ai-interface, home-dashboard, uptime, cloud and congreso with `portainer_managed: true`
+- **THEN** Terraform manages a Portainer stack only for the nine managed entries
+- **AND** the health-gated redeploy triggers webhooks only for those nine stacks
 
 #### Scenario: Entry without portainer_managed
 - **WHEN** a manifest entry omits `portainer_managed`
@@ -77,7 +77,7 @@ For each Portainer-managed stack the module SHALL manage a `portainer_stack` nam
 - **THEN** the plan destroys its `portainer_stack` and its `WEBHOOK_URL_<NAME>` Infisical secret
 
 ### Requirement: Per-Stack Environment Injection
-Each Portainer stack SHALL receive as `env` entries the map in `local.portainer_stack_envs` keyed by its name, built from Infisical env `prod` folders `/infrastructure`, `/stacks/gateway`, `/stacks/identity`, `/stacks/network`, `/stacks/observability`, `/stacks/ai-interface` and `/stacks/uptime`. Maps SHALL exist for gateway, auth, network, observability, ai-interface, uptime, home-dashboard and cloud, each including BASE_DOMAIN from `/infrastructure`.
+Each Portainer stack SHALL receive as `env` entries the map in `local.portainer_stack_envs` keyed by its name, built from Infisical env `prod` folders `/infrastructure`, `/stacks/gateway`, `/stacks/identity`, `/stacks/network`, `/stacks/observability`, `/stacks/ai-interface`, `/stacks/uptime` and `/stacks/congreso`. Maps SHALL exist for gateway, auth, network, observability, ai-interface, uptime, home-dashboard, cloud and congreso, each but congreso including BASE_DOMAIN from `/infrastructure`.
 
 #### Scenario: Derived auth values
 - **WHEN** the auth stack env is built
@@ -89,8 +89,12 @@ Each Portainer stack SHALL receive as `env` entries the map in `local.portainer_
 - **THEN** the corresponding env value is an empty string
 - **AND** home-dashboard always receives HOME_ASSISTANT_URL `http://192.168.1.6:8123`
 
+#### Scenario: Congreso env map
+- **WHEN** the congreso stack env is built
+- **THEN** it holds exactly TZ from `/infrastructure` and CONGRESO_DB_PASS and CONGRESO_TS_AUTHKEY from `/stacks/congreso`, with no BASE_DOMAIN
+
 #### Scenario: Missing required secret or env map
-- **WHEN** a non-optional key such as `/stacks/identity` POSTGRES_PASSWORD is missing, or a managed stack has no entry in `local.portainer_stack_envs`
+- **WHEN** a non-optional key such as `/stacks/identity` POSTGRES_PASSWORD or `/stacks/congreso` CONGRESO_TS_AUTHKEY is missing, or a managed stack has no entry in `local.portainer_stack_envs`
 - **THEN** Terraform planning fails on the map lookup
 
 ### Requirement: Webhook URL Publication
@@ -101,8 +105,8 @@ For every managed stack the module SHALL write the stack's Portainer webhook URL
 - **THEN** its webhook URL is stored as `/deployments/WEBHOOK_URL_AI_INTERFACE`
 
 #### Scenario: Combined list
-- **WHEN** the apply completes with eight managed stacks
-- **THEN** `/deployments/PORTAINER_WEBHOOK_URLS` holds the eight webhook URLs joined with `,` in stack-name order
+- **WHEN** the apply completes with nine managed stacks
+- **THEN** `/deployments/PORTAINER_WEBHOOK_URLS` holds the nine webhook URLs joined with `,` in stack-name order
 
 ### Requirement: Advisory Manifest Checks
 The module SHALL declare Terraform `check` blocks asserting that `stacks_sha` is only combined with a GitHub `repository_url`, that the manifest has `version: 1`, that every managed stack has a non-blank `compose_path`, and that every managed stack has an env map. A failing check SHALL be reported as a warning and SHALL NOT by itself fail plan or apply.
@@ -192,7 +196,7 @@ The execution context SHALL set run_health_redeploy to true only for a push whos
 - **THEN** run_health_redeploy is true alongside run_portainer_apply
 
 ### Requirement: Health Redeploy Stage Environment
-health_gated_redeploy.sh SHALL check out STACKS_SHA in the `stacks` directory when it is set, bootstrapping a shallow fetch from `https://github.com/JoseStud/stacks` when that directory is not a git work tree, then log in to Infisical. It SHALL exit 0 without triggering webhooks when SHADOW_MODE is true; otherwise it SHALL run trigger_webhooks_with_gates.sh on `stacks/stacks.yaml` under `infisical run --path=/deployments`.
+health_gated_redeploy.sh SHALL check out STACKS_SHA in the `stacks` directory when it is set, bootstrapping a shallow fetch from `https://github.com/JoseStud/stacks` when that directory is not a git work tree, then log in to Infisical. It SHALL exit 0 without triggering webhooks when SHADOW_MODE is true; otherwise it SHALL fail unless `/infrastructure` BASE_DOMAIN is non-empty, then run trigger_webhooks_with_gates.sh on `stacks/stacks.yaml` under `infisical run --path=/deployments`.
 
 #### Scenario: Shadow mode
 - **WHEN** SHADOW_MODE is true
@@ -201,15 +205,21 @@ health_gated_redeploy.sh SHALL check out STACKS_SHA in the `stacks` directory wh
 #### Scenario: Manifest at the trusted SHA
 - **WHEN** STACKS_SHA is set
 - **THEN** stack order, dependencies and health settings come from stacks.yaml at STACKS_SHA
-- **AND** the WEBHOOK_URL_* variables come from Infisical `/deployments`
+- **AND** the WEBHOOK_URL_* variables come from Infisical `/deployments`, and BASE_DOMAIN, fetched separately from `/infrastructure`, is exported into the gate script's environment
+
+#### Scenario: BASE_DOMAIN missing
+- **WHEN** SHADOW_MODE is not true and BASE_DOMAIN in `/infrastructure` is absent or empty, or its fetch fails
+- **THEN** the stage exits non-zero before calling any webhook or health URL
+- **AND** for an absent or empty value it prints "BASE_DOMAIN is missing in Infisical /infrastructure; refusing to trigger redeploys." to stderr and exits 1
 
 ### Requirement: Health-Gated Redeploy Sequencing
 The gate script SHALL redeploy every `portainer_managed: true` stack, failing when there are none, in depends_on topological order that follows only Portainer-managed dependencies and fails on a cycle. For each stack it SHALL wait for each listed dependency's health, trigger the stack webhook, then wait for the stack's own health, stopping at the first failure, and SHALL abort before a stack once REDEPLOY_TIMEOUT_SECONDS (default 2400) have elapsed.
 
 #### Scenario: Current manifest order
 - **WHEN** the manifest in stacks/stacks.yaml is redeployed
-- **THEN** stacks are processed as gateway, auth, network, observability, ai-interface, home-dashboard, uptime, cloud
-- **AND** gateway health is checked before auth's webhook, and gateway and auth health before each later stack's webhook
+- **THEN** stacks are processed as gateway, auth, network, observability, ai-interface, home-dashboard, uptime, cloud, congreso
+- **AND** gateway health is checked before auth's webhook, and gateway and auth health before the webhook of each later stack except congreso
+- **AND** congreso, which has no `depends_on` and no `healthcheck_url`, has its webhook triggered without waiting on any health gate
 
 #### Scenario: Dependency cycle
 - **WHEN** two managed stacks depend on each other

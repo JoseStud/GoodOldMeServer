@@ -94,7 +94,12 @@ health_gated_redeploy.sh SHALL check out STACKS_SHA in the `stacks` directory wh
 #### Scenario: Manifest at the trusted SHA
 - **WHEN** STACKS_SHA is set
 - **THEN** stack order, dependencies and health settings come from stacks.yaml at STACKS_SHA
-- **AND** the WEBHOOK_URL_* variables come from Infisical `/deployments`
+- **AND** the WEBHOOK_URL_* variables come from Infisical `/deployments`, and BASE_DOMAIN, fetched separately from `/infrastructure`, is exported into the gate script's environment
+
+#### Scenario: BASE_DOMAIN missing
+- **WHEN** SHADOW_MODE is not true and BASE_DOMAIN in `/infrastructure` is absent or empty, or its fetch fails
+- **THEN** the stage exits non-zero before calling any webhook or health URL
+- **AND** for an absent or empty value it prints "BASE_DOMAIN is missing in Infisical /infrastructure; refusing to trigger redeploys." to stderr and exits 1
 
 #### Scenario: Deploy reference drift
 - **WHEN** SHADOW_MODE is not true and `refs/heads/deploy` is missing or resolves to a commit other than STACKS_SHA

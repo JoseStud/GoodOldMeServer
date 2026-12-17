@@ -68,18 +68,18 @@ On `groups['oci_nodes'][0]` only, the glusterfs role SHALL ensure the stack dire
 
 #### Scenario: Directories pre-created for stacks
 - **WHEN** the glusterfs role runs on the first OCI node
-- **THEN** these directories exist under `/mnt/swarm-shared`: `auth/authelia/config`, `ai-interface/open-webui`, `ai-interface/openclaw/config`, `observability/{prometheus_data,grafana_data,prometheus,loki,promtail,alertmanager,alertmanager_data}`, `gateway/traefik_acme`, `management/homarr/appdata`, `management/portainer/data`, `network/vaultwarden/data`, `network/pihole/node1/etc-pihole`, `network/pihole/node1/etc-dnsmasq.d`, `network/pihole/node2/etc-pihole`, `network/pihole/node2/etc-dnsmasq.d`, `uptime-kuma/data` and `cloud/filebrowser/database`
+- **THEN** these directories exist under `/mnt/swarm-shared`: `auth/authelia/config`, `ai-interface/open-webui`, `ai-interface/openclaw/config`, `observability/{prometheus_data,grafana_data,prometheus,loki,promtail,alertmanager,alertmanager_data}`, `gateway/traefik_acme`, `management/homarr/appdata`, `management/portainer/data`, `network/vaultwarden/data`, `network/pihole/node1/etc-pihole`, `network/pihole/node1/etc-dnsmasq.d`, `network/pihole/node2/etc-pihole`, `network/pihole/node2/etc-dnsmasq.d`, `uptime-kuma/data`, `cloud/filebrowser/database` and `congreso/backups`
 
 #### Scenario: Prometheus data ownership
 - **WHEN** the directory tree has been ensured
 - **THEN** `/mnt/swarm-shared/observability/prometheus_data` and its contents are owned by `65534:65534`
 
 ### Requirement: Node-Local State Directories
-Each OCI node SHALL have node-local state directories with mode 0755 under `/mnt/app_data/local`: `network/vaultwarden-db`, `observability/grafana-db`, `ai-interface/open-webui-db` and `uptime/uptime-kuma-db` owned by `media-srv:media-srv`, `observability/loki_data` owned by `10001:10001`, and `observability/grafana_data` owned by `472:472`.
+Each OCI node SHALL have node-local state directories with mode 0755 under `/mnt/app_data/local`: `network/vaultwarden-db`, `observability/grafana-db`, `ai-interface/open-webui-db`, `uptime/uptime-kuma-db`, `congreso/postgres` and `congreso/tailscale` owned by `media-srv:media-srv`, `observability/loki_data` owned by `10001:10001`, and `observability/grafana_data` owned by `472:472`.
 
 #### Scenario: Local directories on OCI nodes
 - **WHEN** the glusterfs role runs on an `oci_nodes` host
-- **THEN** all six directories exist under `/mnt/app_data/local` with the listed owners and mode 0755
+- **THEN** all eight directories exist under `/mnt/app_data/local` with the listed owners and mode 0755
 
 #### Scenario: Witness has no local state directories
 - **WHEN** the glusterfs role runs on the witness

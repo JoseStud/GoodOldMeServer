@@ -96,7 +96,7 @@ The role SHALL render the controller's `stacks/infisical-agent.yaml` as a Jinja 
 
 #### Scenario: Rendered template set
 - **WHEN** the agent config is rendered on any host
-- **THEN** it renders `/opt/stacks/<stack>/.env.tmpl` to the sibling `.env` for gateway, auth, management, network, observability, media/ai-interface, home-dashboard, uptime and cloud
+- **THEN** it renders `/opt/stacks/<stack>/.env.tmpl` to the sibling `.env` for gateway, auth, management, network, observability, media/ai-interface, home-dashboard, uptime, congreso and cloud
 - **AND** it renders `gateway/config/dynamic/homeassistant.yml.tmpl` to `/mnt/swarm-shared/gateway/traefik_dynamic/homeassistant.yml`, `auth/config/users_database.yml.tmpl` to `users_database.rendered.yml`, and `observability/config/alertmanager.yml.tmpl` to `alertmanager.rendered.yml` alongside their sources
 
 #### Scenario: Agent config changed
@@ -115,7 +115,7 @@ The rendered agent config SHALL attach execute commands (timeout 60) only to the
 - **THEN** the command prints a message such as `Skipping management deploy on <host>; primary manager is <primary>.` and exits 0
 
 #### Scenario: Env-only stacks
-- **WHEN** the `.env` of gateway, auth, network, observability, ai-interface, home-dashboard, uptime or cloud is re-rendered
+- **WHEN** the `.env` of gateway, auth, network, observability, ai-interface, home-dashboard, uptime, congreso or cloud is re-rendered
 - **THEN** no command runs and no redeploy is triggered by the agent
 
 ### Requirement: Agent Service Management

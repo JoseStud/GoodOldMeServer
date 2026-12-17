@@ -13,7 +13,7 @@ Keep Infisical the single source of truth for homelab secrets. This capability c
 ## Requirements
 
 ### Requirement: Infisical Project, Environment and Folder Layout
-All automation SHALL use the Infisical project in `INFISICAL_PROJECT_ID` (Terraform: `var.infisical_project_id`) and the `prod` environment. Secrets live in `/infrastructure`, `/security`, `/cloud-provider/oci`, `/cloud-provider/gcp`, `/management`, `/deployments` and `/stacks/<name>` (`gateway`, `identity`, `management`, `network`, `observability`, `ai-interface`, `uptime`). CI scripts SHALL pass `--projectId` and `--env=prod` explicitly; the root `infisical.json` is `{}`.
+All automation SHALL use the Infisical project in `INFISICAL_PROJECT_ID` (Terraform: `var.infisical_project_id`) and the `prod` environment. Secrets live in `/infrastructure`, `/security`, `/cloud-provider/oci`, `/cloud-provider/gcp`, `/management`, `/deployments` and `/stacks/<name>` (`gateway`, `identity`, `management`, `network`, `observability`, `ai-interface`, `uptime`, `congreso`). CI scripts SHALL pass `--projectId` and `--env=prod` explicitly; the root `infisical.json` is `{}`.
 
 #### Scenario: Stage script access
 - **WHEN** a CI stage script reads or writes a secret
@@ -98,8 +98,8 @@ Terraform SHALL read secrets through `infisical_secrets` data sources, configure
 
 #### Scenario: Portainer stack environments
 - **WHEN** the `terraform/portainer` module builds `portainer_stack_envs`
-- **THEN** it reads `/infrastructure` and `/stacks/{gateway,identity,network,observability,ai-interface,uptime}`
-- **AND** it requires `GF_DB_PASS`, `OPENWEBUI_DB_PASS`, `UPTIME_KUMA_DB_PASS`, `AUTHELIA_STORAGE_ENCRYPTION_KEY` and `AUTHELIA_IDENTITY_PROVIDERS_OIDC_CLIENTS_0_CLIENT_SECRET` among its directly indexed keys
+- **THEN** it reads `/infrastructure` and `/stacks/{gateway,identity,network,observability,ai-interface,uptime,congreso}`
+- **AND** it requires `GF_DB_PASS`, `OPENWEBUI_DB_PASS`, `UPTIME_KUMA_DB_PASS`, `CONGRESO_DB_PASS`, `CONGRESO_TS_AUTHKEY`, `AUTHELIA_STORAGE_ENCRYPTION_KEY` and `AUTHELIA_IDENTITY_PROVIDERS_OIDC_CLIENTS_0_CLIENT_SECRET` among its directly indexed keys
 
 ### Requirement: Preflight Secret Validation Invocation
 `preflight.secret_validation` SHALL run `.github/scripts/stages/secret_validation.sh` in an `infisical`-profile container, unless none of the infra, ansible, portainer, host-sync and health stages is enabled. The script SHALL require `INFISICAL_PROJECT_ID`, check stage-specific auth inputs, call `setup_infisical`, and exit non-zero at the first missing or invalid secret. A non-zero exit SHALL abort the pipeline.
@@ -152,6 +152,11 @@ When `RUN_ANSIBLE`, `RUN_PORTAINER` or `RUN_HEALTH` is `true`, `secret_validatio
 #### Scenario: Health redeploy without Portainer apply
 - **WHEN** `RUN_HEALTH` is `true` and `RUN_PORTAINER` is `false`
 - **THEN** the following `/deployments` secrets are validated with the value check: `WEBHOOK_URL_GATEWAY`, `WEBHOOK_URL_AUTH`, `WEBHOOK_URL_NETWORK`, `WEBHOOK_URL_OBSERVABILITY`, `WEBHOOK_URL_AI_INTERFACE`, `WEBHOOK_URL_UPTIME` and `WEBHOOK_URL_CLOUD`
+
+#### Scenario: Congreso secrets outside the validated set
+- **WHEN** `secret_validation.sh` validates the stack secret set or the `/deployments` webhook URLs
+- **THEN** neither `/stacks/congreso` `CONGRESO_DB_PASS` and `CONGRESO_TS_AUTHKEY` nor `/deployments` `WEBHOOK_URL_CONGRESO` is checked
+- **AND** a missing congreso stack secret surfaces only when Terraform reads it during portainer-apply, and a missing webhook URL only when the health-gated redeploy reaches the congreso stack
 
 ### Requirement: Secret Value Checks
 The validation helpers in `workflow_common.sh` SHALL reject empty values and placeholder values (`is_placeholder_value`). The https check SHALL require a match for `^https://[^[:space:]]+$`. `assert_url_value` SHALL accept `http://` or `https://` URLs. `assert_bcrypt_hash_value` SHALL require a match for `^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$`. Both URL checks SHALL also reject placeholders, and an unsupported kind in `validate_infisical_secret` SHALL fail.

@@ -87,6 +87,11 @@ Before running the pipeline, the `dagger-pipeline` job SHALL join the tailnet wi
 - **THEN** it checks out with `fetch-depth: 0` and recursive submodules, authenticates Tailscale with `vars.TS_OAUTH_CLIENT_ID` and `secrets.TS_OAUTH_SECRET`, installs Dagger via `dagger/dagger-for-github@v7`, the Infisical CLI from its apt repository, `pip install ./ci`, `ansible-core==<vars.ANSIBLE_CORE_VERSION or 2.20.2>` and `passlib[bcrypt]`
 - **AND** it runs `dagger run python -m ci_pipeline` in environment `Jux` with a 120-minute job timeout
 
+#### Scenario: Pinned Dagger CLI
+- **WHEN** the `Install Dagger` step runs
+- **THEN** `dagger/dagger-for-github@v7` installs Dagger CLI and engine version `0.21.8` (`verb: version`, `version: "0.21.8"`), not the newest release
+- **AND** a different version is installed only after that input is edited in `orchestrator.yml`; the `dagger-io` SDK range in `ci/pyproject.toml` is pinned separately
+
 ### Requirement: Dagger Proxy Binding
 The pipeline SHALL expose runner TCP port 1055 to containers as a Dagger host service bound under hostname `tailscale-proxy`, and SHALL set `ALL_PROXY=socks5://tailscale-proxy:1055`, `SSH_PROXY_HOST=tailscale-proxy`, `SSH_PROXY_PORT=1055` and a fixed `NO_PROXY` list in every containerized stage except stacks-sha-trust and cloudflare-dns-sync, which get no proxy.
 
@@ -199,7 +204,7 @@ A failing stage SHALL end the pipeline without starting any later stage, and the
 - **AND** the value reaches the listed stage containers, and the Ansible subprocess through the inherited runner environment, which apply their own shadow handling
 
 ### Requirement: Containerized Stage Provisioning
-Containerized stages SHALL mount the repository at `/work` as the working directory, excluding `.git`, `ci/.venv`, `ci/.pytest_cache` and `__pycache__`, and SHALL be built from profiles: `base` (`alpine:3.21` with bash, curl, git, coreutils, jq), `network` (base plus python3, netcat-openbsd, yq, Infisical CLI), `infisical` (base plus Infisical CLI), `terraform` (`hashicorp/terraform:latest` with bash, curl, git, jq, Infisical CLI) and `webhook` (network plus gomplate).
+Containerized stages SHALL mount the repository at `/work` as the working directory, excluding `.git`, `ci/.venv`, `ci/.pytest_cache` and `__pycache__`, and SHALL be built from profiles: `base` (`alpine:3.21` with bash, curl, git, coreutils, jq), `network` (base plus python3, netcat-openbsd, yq, Infisical CLI), `infisical` (base plus Infisical CLI), `terraform` (`hashicorp/terraform:<TERRAFORM_VERSION>` with bash, curl, git, jq, Infisical CLI) and `webhook` (network plus gomplate).
 
 #### Scenario: Pinned query tools from the lock file
 - **WHEN** `.github/ci/tool-versions.lock`, read from the pipeline's working directory, defines `JQ_VERSION`/`JQ_SHA256` and `YQ_VERSION`/`YQ_SHA256` (currently jq `1.7.1` and yq `4.52.1`)
@@ -207,9 +212,24 @@ Containerized stages SHALL mount the repository at `/work` as the working direct
 - **AND** each binary is verified with `sha256sum -c`, and a checksum mismatch fails the container build
 
 #### Scenario: Lock file or pin missing
-- **WHEN** the lock file is absent, or a tool's version or checksum key is missing
+- **WHEN** the lock file is absent, or the version or checksum key of jq or yq is missing
 - **THEN** that tool is installed unpinned with `apk add --no-cache jq` or `apk add --no-cache yq`
 - **AND** requesting an unknown profile name raises a `ValueError`
+
+#### Scenario: Pinned Terraform image
+- **WHEN** the `terraform` profile is built and the lock file defines `TERRAFORM_VERSION` (currently `1.16.7`)
+- **THEN** the container starts from image `hashicorp/terraform:<TERRAFORM_VERSION>`, never a floating tag such as `latest`
+- **AND** the CLI in that image writes the `goodoldme-portainer` state, because that workspace runs with local operations
+
+#### Scenario: Terraform pin missing
+- **WHEN** the `terraform` profile is built while `TERRAFORM_VERSION` is missing or empty, or the lock file is absent
+- **THEN** building the profile raises `ValueError` ("TERRAFORM_VERSION must be pinned in .github/ci/tool-versions.lock; refusing to run portainer-apply on a floating Terraform image.") and no Terraform container is defined
+- **AND** in a run this happens when portainer-apply-debug is built, after the earlier stages have run; the exception is not a Dagger `ExecError`, so the pipeline exits non-zero with a traceback instead of `pipeline: stage failed`, and no later stage starts
+
+#### Scenario: gomplate download
+- **WHEN** the `webhook` profile is built
+- **THEN** gomplate is fetched from `https://github.com/hairyhenderson/gomplate/releases/latest/download/gomplate_linux-amd64` with `curl -fsSL`, made executable and run as `gomplate --version`
+- **AND** an HTTP error or a download that does not execute fails the container build, but the gomplate version is neither pinned nor checksum-verified
 
 #### Scenario: Stage profiles and credentials
 - **WHEN** stages are built

@@ -1,7 +1,7 @@
 # repository-validation Specification
 
 ## Purpose
-Non-deploying CI checks for this repository: path-filtered pull_request and push validation of Terraform, Ansible, GitHub Actions YAML and the stacks gitlink, a weekly Ansible Galaxy freshness check, pinned tool bootstrapping from `.github/ci/tool-versions.lock`, and Dependabot update schedules. None of these workflows apply infrastructure changes.
+Non-deploying CI checks for this repository: path-filtered pull_request and push validation of Terraform, Ansible, GitHub Actions YAML and the stacks gitlink, the `ci_pipeline` unit tests, a weekly Ansible Galaxy freshness check, pinned tool bootstrapping from `.github/ci/tool-versions.lock`, and Dependabot update schedules. None of these workflows apply infrastructure changes.
 
 ## Requirements
 
@@ -16,25 +16,25 @@ Validate Terraform, Validate Ansible and Validate Planner Contracts SHALL run on
 #### Scenario: Workflow-specific path filters
 - **WHEN** a pull request changes only `terraform/**`, only `ansible/**` or `.ansible-lint`, only top-level `scripts/**`, or only `docs/**`, `README.md` or `.github/dependabot.yml`
 - **THEN** only Validate Terraform, only Validate Ansible, only Validate Planner Contracts, or only Lint GitHub Actions runs, respectively
-- **AND** `.github/scripts/**` triggers the three validate workflows but not Lint GitHub Actions
+- **AND** `.github/scripts/**` triggers the three validate workflows and Test CI Pipeline but not Lint GitHub Actions
 
 #### Scenario: Stacks gitlink bump in a pull request
 - **WHEN** a pull request changes the `stacks` gitlink or `.gitmodules`
 - **THEN** Validate Terraform, Validate Ansible, Validate Planner Contracts and Lint GitHub Actions all run
 
 ### Requirement: Workflow Concurrency And Token Permissions
-Validate Terraform, Validate Ansible, Validate Planner Contracts and Lint GitHub Actions SHALL use concurrency group `<workflow file base name>-<github.ref_name, else default branch, else main>` with `cancel-in-progress: true`; Check Ansible Galaxy Updates SHALL declare none. All five SHALL grant `contents: read`; the three validate workflows SHALL also grant `checks`, `statuses` and `pull-requests` read, and only Validate Terraform SHALL grant `id-token: write`.
+Validate Terraform, Validate Ansible, Validate Planner Contracts, Lint GitHub Actions and Test CI Pipeline SHALL use concurrency group `<workflow file base name>-<github.ref_name, else default branch, else main>` with `cancel-in-progress: true`; Check Ansible Galaxy Updates SHALL declare none. All six SHALL grant `contents: read`; the three validate workflows SHALL also grant `checks`, `statuses` and `pull-requests` read, and only Validate Terraform SHALL grant `id-token: write`.
 
 #### Scenario: Superseded run on the same ref
-- **WHEN** a new run of one of the four workflows starts for a ref while an earlier run of the same workflow for that ref is in progress
+- **WHEN** a new run of one of the five workflows starts for a ref while an earlier run of the same workflow for that ref is in progress
 - **THEN** the earlier run is cancelled
 
 #### Scenario: Pull request and push runs for the same branch
 - **WHEN** the same branch produces both a `pull_request` run (ref name `<number>/merge`) and a `push` run (ref name `<branch>`)
 - **THEN** the two runs fall in different concurrency groups and do not cancel each other
 
-#### Scenario: Minimal token for lint and Galaxy check
-- **WHEN** Lint GitHub Actions or Check Ansible Galaxy Updates runs
+#### Scenario: Minimal token for lint, tests and Galaxy check
+- **WHEN** Lint GitHub Actions, Test CI Pipeline or Check Ansible Galaxy Updates runs
 - **THEN** its `GITHUB_TOKEN` carries only `contents: read`
 
 ### Requirement: Terraform Format And Multi-Root Validation
@@ -54,19 +54,23 @@ Validate Terraform SHALL run `terraform fmt -check -recursive terraform`, and SH
 - **THEN** validation initializes it with `-backend=false` and uses no backend or Terraform Cloud credentials
 
 ### Requirement: Secret-Bearing Job Eligibility
-The `tfc-speculative-plan` job of Validate Terraform and the `stacks-sha-trust` job of Validate Planner Contracts SHALL run only when `github.actor` is not `dependabot[bot]` and, for `pull_request` events, the head repository equals the base repository; both jobs SHALL run in the GitHub environment `Jux`.
+The `tfc-speculative-plan` job of Validate Terraform and the `stacks-sha-trust` job of Validate Planner Contracts SHALL run only for `push` events to `refs/heads/main` when `github.actor` is not `dependabot[bot]`; both jobs SHALL run in the GitHub environment `Jux`, whose deployment branch policy admits only `main`. On every other event or ref they SHALL be skipped, not failed.
 
 #### Scenario: Dependabot change
 - **WHEN** a run of either workflow is triggered with `github.actor` equal to `dependabot[bot]`
 - **THEN** `tfc-speculative-plan` and `stacks-sha-trust` are skipped
 - **AND** the remaining jobs of those workflows still run
 
-#### Scenario: Pull request from a fork
-- **WHEN** a pull request's head repository full name differs from the base repository
-- **THEN** `tfc-speculative-plan` and `stacks-sha-trust` are skipped
+#### Scenario: Pull request
+- **WHEN** either workflow runs for a `pull_request` event, whether the head repository is this repository or a fork
+- **THEN** `tfc-speculative-plan` and `stacks-sha-trust` are skipped and the remaining jobs still run
 
-#### Scenario: Same-repository push
-- **WHEN** a non-Dependabot actor pushes matching changes to any branch of the repository
+#### Scenario: Push to a feature branch
+- **WHEN** a non-Dependabot actor pushes matching changes to a branch other than `main`
+- **THEN** both jobs are skipped
+
+#### Scenario: Push to main
+- **WHEN** a non-Dependabot actor pushes matching changes to `main`
 - **THEN** both jobs run in the `Jux` environment
 
 ### Requirement: Terraform Cloud Speculative Plan
@@ -109,12 +113,12 @@ Validate Ansible SHALL run `ansible-lint -c .ansible-lint ansible`, applying pro
 - **AND** no remote host is contacted
 
 ### Requirement: Tool Version Lock File
-`.github/ci/tool-versions.lock` SHALL hold `KEY=VALUE` shell assignments for `JQ_VERSION`, `JQ_SHA256`, `YQ_VERSION`, `YQ_SHA256`, `ANSIBLE_CORE_VERSION`, `ANSIBLE_LINT_VERSION`, `ACTIONLINT_VERSION` and `YAMLLINT_VERSION`, and the validation workflows and the bootstrap-query-tools action SHALL obtain these tool versions by sourcing that file rather than hard-coding them.
+`.github/ci/tool-versions.lock` SHALL hold `KEY=VALUE` shell assignments for `JQ_VERSION`, `JQ_SHA256`, `YQ_VERSION`, `YQ_SHA256`, `TERRAFORM_VERSION`, `ANSIBLE_CORE_VERSION`, `ANSIBLE_LINT_VERSION`, `ACTIONLINT_VERSION` and `YAMLLINT_VERSION`. The validation workflows and the bootstrap-query-tools action SHALL source that file, and the Dagger pipeline SHALL parse it, rather than hard-coding these versions.
 
 #### Scenario: Pin bump
 - **WHEN** a value in `.github/ci/tool-versions.lock` changes
 - **THEN** subsequent runs of the consuming validation jobs install the new pinned version
-- **AND** a pull request containing the change triggers all four pull_request validation workflows through their `.github/ci/**` path filter
+- **AND** a pull request containing the change triggers the four pull_request validation workflows and Test CI Pipeline through their `.github/ci/**` path filter
 
 #### Scenario: Version string formats
 - **WHEN** the bootstrap action builds download URLs and the lint workflow installs actionlint
@@ -159,9 +163,10 @@ The `stacks-sha-trust` job SHALL resolve the stacks gitlink with `git rev-parse 
 - **WHEN** the script exits zero for the gitlink SHA
 - **THEN** the job succeeds
 
-#### Scenario: Pull request merge result
-- **WHEN** the job runs for a `pull_request` event
-- **THEN** the evaluated SHA is the `stacks` gitlink in the checked-out pull request merge commit
+#### Scenario: Push to main
+- **WHEN** the job runs for a push to `main`
+- **THEN** the evaluated SHA is the `stacks` gitlink in the pushed commit
+- **AND** a pull request never evaluates its gitlink with this job, because the job is skipped for `pull_request` events
 
 ### Requirement: GitHub Actions Lint Checks
 Lint GitHub Actions SHALL install actionlint with `go install` (Go 1.24) at `ACTIONLINT_VERSION` and yamllint with pip at `YAMLLINT_VERSION`, then run `actionlint -color`, run yamllint on `.github/ci`, `.github/workflows` and `.github/dependabot.yml` with an inline config extending `default` that disables `truthy`, `line-length` and `document-start`, and parse every `.yml`/`.yaml` file under `.github` with `yq eval '.'`.
@@ -177,6 +182,25 @@ Lint GitHub Actions SHALL install actionlint with `go install` (Go 1.24) at `ACT
 #### Scenario: Unparseable YAML under .github
 - **WHEN** any `.yml` or `.yaml` file anywhere under `.github`, including `.github/actions`, cannot be parsed by yq
 - **THEN** the `Run yq parse checks` step fails
+
+### Requirement: CI Pipeline Unit Tests
+Test CI Pipeline (`.github/workflows/test-ci-pipeline.yml`) SHALL run on `pull_request` and on `push` to any branch when a change touches `ci/**`, `.github/ci/**`, `.github/actions/**`, `.github/scripts/**`, `.github/workflows/orchestrator.yml` or its own workflow file. Its `pytest` job SHALL set up Python 3.12, install the pinned jq and yq through bootstrap-query-tools, install `./ci[dev]`, and run `python -m pytest -v` in `ci` with a 15-minute timeout.
+
+#### Scenario: Pipeline code change
+- **WHEN** a pull request changes only files under `ci/**`
+- **THEN** Test CI Pipeline runs, and Validate Terraform, Validate Ansible, Validate Planner Contracts and Lint GitHub Actions do not
+
+#### Scenario: Stacks gitlink bump
+- **WHEN** a pull request changes only the `stacks` gitlink or `.gitmodules`
+- **THEN** Test CI Pipeline does not run
+
+#### Scenario: Deploy-path pin regression
+- **WHEN** `TERRAFORM_VERSION` in the lock file is not an exact `x.y.z` version, a container profile starts from a `:latest` image, the gomplate download drops `curl -fsSL`, the orchestrator's `dagger/dagger-for-github` step has no exact `version:`, or `dagger-io` in `ci/pyproject.toml` has no upper bound
+- **THEN** a test in `ci/tests/test_containers.py` fails and the `pytest` job fails
+
+#### Scenario: Health-gated redeploy stage tests
+- **WHEN** the suite runs `health_gated_redeploy.sh` against stub `infisical`, `curl`, `gomplate` and `sleep` binaries
+- **THEN** the job fails if a missing BASE_DOMAIN lets any webhook fire, or if webhooks and health checks do not follow manifest dependency order
 
 ### Requirement: Weekly Galaxy Collection Update Check
 Check Ansible Galaxy Updates SHALL run on cron `0 9 * * 1` (Mondays 09:00 UTC) and on `workflow_dispatch`, compare each collection's pinned `version` in `ansible/requirements.yml` with `highest_version.version` from the Galaxy v3 collections index API, and fail with an `::error::` annotation when at least one pinned version differs from the latest.
@@ -200,7 +224,7 @@ Check Ansible Galaxy Updates SHALL run on cron `0 9 * * 1` (Mondays 09:00 UTC) a
 #### Scenario: Dependabot submodule bump pull request
 - **WHEN** Dependabot opens a pull request bumping the `stacks` gitlink
 - **THEN** the four pull_request validation workflows run through their `stacks` path filter
-- **AND** `tfc-speculative-plan` and `stacks-sha-trust` are skipped for `dependabot[bot]`
+- **AND** `tfc-speculative-plan` and `stacks-sha-trust` are skipped, as for every pull request
 
 #### Scenario: Galaxy collections outside Dependabot
 - **WHEN** collections pinned in `ansible/requirements.yml` fall behind Galaxy

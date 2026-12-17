@@ -1,7 +1,7 @@
 # stacks-trust-verification Specification
 
 ## Purpose
-Before anything uses the `stacks` submodule gitlink SHA (repository `JoseStud/stacks`), confirm that the commit is on the stacks `main` lineage and that its GitHub CI signals are green. The check is implemented by `.github/scripts/stacks/verify_trusted_stacks_sha.sh`. It runs as a preflight in the orchestrator, and as a check on pull requests and pushes in the validate-planner-contracts workflow.
+Before anything uses the `stacks` submodule gitlink SHA (repository `JoseStud/stacks`), confirm that the commit is on the stacks `main` lineage and that its GitHub CI signals are green. The check is implemented by `.github/scripts/stacks/verify_trusted_stacks_sha.sh`. It runs as a preflight in the orchestrator, and as a check on pushes to `main` in the validate-planner-contracts workflow.
 
 ## Requirements
 
@@ -143,14 +143,19 @@ The `dagger-pipeline` job of `.github/workflows/orchestrator.yml` SHALL run the 
 - **THEN** the stage prints `stacks-sha-trust: skipped (no stacks_sha)` and does not run the script
 
 ### Requirement: Pull Request and Push Gate
-The `stacks-sha-trust` job in `.github/workflows/validate-planner-contracts.yml` SHALL run on `push` and `pull_request` events that touch its watched paths, including `stacks` and `.gitmodules`. It SHALL resolve the gitlink with `git rev-parse HEAD:stacks` and run the script in one-shot mode (no `WAIT_FOR_SUCCESS`), passing the workflow `GITHUB_TOKEN` and the `STACKS_REPO_READ_TOKEN` secret. It SHALL be skipped for `dependabot[bot]` and for fork pull requests.
+The `stacks-sha-trust` job in `.github/workflows/validate-planner-contracts.yml` SHALL run only for `push` events to `refs/heads/main` that touch its watched paths, including `stacks` and `.gitmodules`. It SHALL resolve the gitlink with `git rev-parse HEAD:stacks` and run the script in one-shot mode (no `WAIT_FOR_SUCCESS`), passing the workflow `GITHUB_TOKEN` and the `STACKS_REPO_READ_TOKEN` secret. It SHALL be skipped for `pull_request` events, pushes to other branches and `dependabot[bot]`.
 
 #### Scenario: Stacks CI still running
-- **WHEN** a same-repository pull request points the gitlink at a stacks SHA whose CI is still in progress
+- **WHEN** a push to `main` points the gitlink at a stacks SHA whose CI is still in progress
 - **THEN** the job fails without waiting for the stacks CI to finish
 
-#### Scenario: Fork pull request
-- **WHEN** the pull request head repository differs from `github.repository`
+#### Scenario: Pull request
+- **WHEN** the workflow runs for a `pull_request` event, from the same repository or from a fork
+- **THEN** the `stacks-sha-trust` job is skipped by its `if` condition, instead of failing on the `Jux` environment's deployment branch policy, which admits only `main`
+- **AND** the gitlink is next checked by this job on the push to `main` and by the orchestrator preflight before any mutation
+
+#### Scenario: Push to another branch
+- **WHEN** a commit that changes the `stacks` gitlink is pushed to a branch other than `main`
 - **THEN** the `stacks-sha-trust` job is skipped
 
 #### Scenario: Dependabot actor
