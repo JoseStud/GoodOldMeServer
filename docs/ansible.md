@@ -118,18 +118,47 @@ This ordering matches the infrastructure design: the GCP witness self-registers 
 
 Examples below assume you run commands from the repository root.
 
+`provision.yml` imports its roles statically (`ansible.builtin.import_role`), so Ansible resolves every role while it parses the playbook, before any host is contacted. Roles resolve from `ansible/roles`: repo-root commands set `ANSIBLE_ROLES_PATH=ansible/roles`, as the CI runner (`.github/scripts/stages/ansible_run.sh`) does, and runs from inside `ansible/` pick up `roles_path = roles` from `ansible/ansible.cfg`. Without either, the playbook fails with `the role '<name>' was not found`.
+
 ## Tags Matrix
 
-| Phase | Tags | Includes | Example `--tags` | Example `--skip-tags` |
+Each phase is a role import that carries its phase tag, and every imported task and handler inherits that tag. A tag filter therefore runs exactly the role tasks of the matching phases, plus the handlers they notify (for example `Restart infisical agent` under `phase7_runtime_sync`) and the `always`-tagged connection tasks of each play. Tasks of the other phases do not run. Under `phase6_portainer` alone the swarm role does not run, so `ts_ip` is undefined and the `PORTAINER_API_URL` write is skipped; run `phase5_swarm,phase6_portainer` to include it.
+
+Preview what a filter selects without contacting any host by adding `--list-tasks`:
+
+```bash
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --list-tasks --tags sync-configs
+```
+
+Role tasks are listed as `<role> : <task>`. Besides the `always`-tagged connection tasks, the `sync-configs` listing shows only the seven `glusterfs : Sync ...` / `glusterfs : Seed ...` tasks.
+
+The shared service-account variables `service_user`, `service_uid`, `service_group` and `service_gid` (`media-srv`, `1500`) are defined once, in `ansible/playbooks/group_vars/all.yml` next to the playbook. They therefore load for both `inventory-ci.yml` and `ansible/inventory/terraform.yml` and under any tag filter, including `sync-configs` alone. No role's defaults redefine them.
+
+| Phase | Tags | Imports | Example `--tags` | Example `--skip-tags` |
 |------|------|----------|------------------|-----------------------|
 | Phase 1: Base system | `phase1_base` | `system_user`, `storage` (OCI only), `infisical_cli` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase1_base` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase1_base` |
 | Phase 2: Docker | `phase2_docker` | `docker` role | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase2_docker` |
 | Phase 3: Tailscale | `phase3_tailscale` | `tailscale` role (install/auth/verify) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase3_tailscale` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase3_tailscale` |
-| Phase 4: GlusterFS | `phase4_glusterfs` | `glusterfs` role + config sync include | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase4_glusterfs` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase4_glusterfs` |
-| Phase 4b: Config sync only | `sync-configs` | `roles/glusterfs/tasks/sync-configs.yml` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags sync-configs` |
+| Phase 4: GlusterFS | `phase4_glusterfs` | `glusterfs` role + config sync import | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase4_glusterfs` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase4_glusterfs` |
+| Phase 4b: Config sync only | `sync-configs` | `glusterfs` role with `tasks_from: sync-configs` (`roles/glusterfs/tasks/sync-configs.yml`) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags sync-configs` |
 | Phase 5: Swarm | `phase5_swarm` | `swarm` role | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase5_swarm` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase5_swarm` |
-| Phase 6: Portainer bootstrap | `phase6_portainer` | `portainer_bootstrap` role (first OCI node only) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase6_portainer` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase6_portainer` |
+| Phase 6: Portainer bootstrap | `phase6_portainer` | `portainer_bootstrap` role (first OCI node only) and a check that this node leads the play | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase6_portainer` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase6_portainer` |
 | Phase 7: Runtime sync | `phase7_runtime_sync` | `runtime_sync` role (`/opt/stacks`, agent config, helper, service) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase7_runtime_sync` |
+
+### Tag scoping check
+
+Validate Ansible (`.github/workflows/validate-ansible.yml`) runs `ansible-lint -c .ansible-lint ansible`, the `--syntax-check` and a phase tag scoping check, all with `ANSIBLE_ROLES_PATH=ansible/roles` and against a generated localhost inventory (`/tmp/ansible-syntax.ini`), so no host is contacted and no secret is read. The scoping check, `.github/scripts/ansible/check_tag_scoping.py`, runs `--list-tasks --tags <tag>` for every phase tag in `ROLE_PHASE_MAP` (`ci/src/ci_pipeline/context.py`) and for `sync-configs`. It fails when:
+
+- a role mapped to a tag lists no task under it, as happens with a tagged dynamic `include_role` that has no `apply` tags;
+- a tag lists tasks of a role that is not mapped to it;
+- the `sync-configs` listing lacks `glusterfs : Sync Authelia configuration to GlusterFS` or contains a glusterfs main-role task such as `glusterfs : Install GlusterFS server`;
+- a directory under `ansible/roles/` has no `ansible/roles/<name>/` entry in `ROLE_PHASE_MAP`.
+
+A new role therefore needs a `ROLE_PHASE_MAP` entry (and the matching line in [CI Plan Contract](ci-plan-contract.md#ansible-tag-computation)). Validate Ansible also runs when only `ci/src/ci_pipeline/context.py` changes. Run the check locally against a localhost inventory such as the one the workflow writes:
+
+```bash
+python3 .github/scripts/ansible/check_tag_scoping.py --inventory /tmp/ansible-syntax.ini
+```
 
 ## Runtime & Failure Expectations by Phase
 
@@ -253,6 +282,8 @@ GlusterFS shared directories are owned by `media-srv:media-srv` (UID/GID 1500) w
 
 **Applies to:** First OCI manager node only
 
+The import's `when: inventory_hostname == groups['oci_nodes'][0]` is copied onto every role task, so the other hosts skip each task. The role's controller-side Infisical writes are `run_once` tasks, which Ansible evaluates for the first active host of the play only, and `PORTAINER_API_URL` reads that host's `ts_ip` fact from phase 5. A phase-6 check therefore fails the run on `groups['oci_nodes'][0]` if it is not the first active host of the cluster play; `inventory-ci.yml` lists `oci-node-1` first.
+
 | Role | What It Does |
 |------|-------------|
 | `portainer_bootstrap` | Deploys the management stack (Portainer server + agent + Homarr) via `docker stack deploy`, waits for the Portainer API to be healthy, generates a bcrypt hash of the admin password, writes `PORTAINER_ADMIN_PASSWORD_HASH` to Infisical `/stacks/management`, repairs/rotates the Portainer API key if needed, and writes `PORTAINER_URL` + `PORTAINER_API_URL` + `PORTAINER_API_KEY` to Infisical `/management` |
@@ -305,27 +336,27 @@ GlusterFS shared directories are owned by `media-srv:media-srv` (UID/GID 1500) w
 
 ```
 ansible/
-├── ansible.cfg                      # SSH cert auth (ed25519), inventory path, remote_user=ubuntu
+├── ansible.cfg                      # SSH cert auth (ed25519), inventory path, remote_user=ubuntu, roles_path=roles
 ├── requirements.yml                 # Galaxy collection dependencies
 ├── inventory/
 │   └── terraform.yml                # Dynamic inventory from Terraform state
 ├── playbooks/
-│   └── provision.yml                # 7-phase provisioning playbook (with tags)
+│   ├── group_vars/all.yml           # Shared service account (service_user/uid/group/gid)
+│   └── provision.yml                # 7-phase provisioning playbook (tagged role imports)
 └── roles/
     ├── system_user/
-    │   ├── defaults/main.yml        # Parameterized user/group (service_user, service_uid)
     │   └── tasks/main.yml           # Create service user/group
     ├── storage/
     │   ├── defaults/main.yml        # Parameterized device/mount point
     │   └── tasks/main.yml           # Discover block device, partition + mount
     ├── docker/
-    │   ├── defaults/main.yml        # Parameterized user
     │   └── tasks/main.yml           # APT repo install Docker, enable service
     ├── infisical_cli/
     │   └── tasks/main.yml           # Install Infisical CLI via official APT repo
     ├── glusterfs/
-    │   ├── defaults/main.yml        # service_user / service_group (defaults: media-srv)
-    │   └── tasks/main.yml           # GlusterFS replica-3-arbiter-1 volume + shared dirs
+    │   └── tasks/
+    │       ├── main.yml             # GlusterFS replica-3-arbiter-1 volume + shared dirs
+    │       └── sync-configs.yml     # Stack config sync (imported with tasks_from)
     ├── swarm/
     │   └── tasks/main.yml           # 3-manager Swarm init + overlay network
     ├── portainer_bootstrap/

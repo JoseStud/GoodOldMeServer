@@ -111,7 +111,9 @@ Use this responsibility split during bootstrap:
 - **Automation does:** sync static config, render the runtime-managed users database from Infisical, copy it onto GlusterFS, and trigger the auth stack redeploy on the primary manager when that rendered file changes.
 - **You do not need to:** edit `/mnt/swarm-shared/auth/authelia/config/users_database.yml` by hand, paste OIDC secrets into repo YAML files, or manually copy auth config files onto the nodes.
 
-If you are running the normal full bootstrap path (`provision.yml` without phase tags, or the infra orchestrator full reconcile), both `sync-configs` and `phase7_runtime_sync` are already included. The tagged commands below are for targeted/manual convergence and break-glass workflows.
+If you are running the normal full bootstrap path (`provision.yml` without phase tags, or the infra orchestrator full reconcile), both `sync-configs` and `phase7_runtime_sync` are already included. A stacks submodule bump also runs both through the orchestrator: `phase7_runtime_sync` on every node and `sync-configs` on the primary manager (see [Updating a Stack](#updating-a-stack)). The tagged commands below are for targeted/manual convergence and break-glass workflows.
+
+A phase tag runs exactly the role tasks (and notified handlers) of that phase, so these commands change hosts: `phase7_runtime_sync` rewrites `/opt/stacks` and restarts `infisical-agent` on every node it targets, and `sync-configs` overwrites the static config files on GlusterFS. Add `--list-tasks` to preview a command without contacting any host.
 
 **1. Sync config files to GlusterFS:**
 
@@ -343,6 +345,13 @@ Every stack is linked to the `JoseStud/stacks` Git repository in Portainer with 
 1. Push stacks changes to the stacks repo `main` (triggers `stacks-ci.yml` for validation).
 2. Update the stacks submodule pointer in the infra repo and push to `main`.
 3. Infra `orchestrator.yml` detects the stacks gitlink change and runs a full reconcile: it waits for trusted `stacks_sha` checks before preflight mutations, validates secrets, runs `phase7_runtime_sync`, runs `sync-configs`, runs `terraform/portainer-root apply` with the trusted `stacks_sha` selecting the fetched `stacks.yaml`, then redeploys every Portainer-managed stack from Portainer's configured `repository_reference`.
+
+   What the two Ansible runs of a bump change on the hosts:
+
+   - `phase7_runtime_sync` runs on all three nodes (`oci-node-1`, `oci-node-2`, `gcp-witness`). It rewrites `/opt/stacks` to the pinned stacks SHA with rsync `--delete`, which also deletes agent-rendered non-`.env` files such as `*.rendered.yml` until the agent renders them again. It injects the `*.tmpl` placeholders again and restarts `infisical-agent` on every node, on every bump, because rsync restores the un-injected templates each time.
+   - On the primary manager the restarted agent re-renders `management/.env` and runs `docker stack deploy management`; `portainer-server` or `homarr` restart only if their rendered spec differs from what is running. The agent also reruns the auth-users and Alertmanager sync helpers, which rewrite their runtime files on GlusterFS.
+   - `sync-configs` runs on the primary manager only and overwrites `configuration.yml`, `prometheus.yml`, `alert-rules.yml`, `loki-config.yaml` and `promtail.yml` on `/mnt/swarm-shared` from the pinned checkout. The seed-only `users_database.yml` and `alertmanager.yml` are left alone. Running containers pick up the new files only when they restart or reload; the webhook redeploy that follows may leave a service whose spec did not change on its old in-memory config.
+   - No Portainer DB volume, GlusterFS brick, block volume or node-local database contents are touched.
 4. Health gates use manifest dependencies and manifest order: Gateway is checked first (`gateway-health.<BASE_DOMAIN>/healthz`), then Auth, then the remaining Portainer-managed stacks. The Ansible-managed `management` stack stays outside this webhook flow.
 
 Trusted `stacks_sha` means:
