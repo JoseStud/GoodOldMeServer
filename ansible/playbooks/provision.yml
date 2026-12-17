@@ -22,29 +22,29 @@
 
     # === Phase 1: Base system setup ===
     - name: Run system_user role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: system_user
       tags: [phase1_base]
 
     - name: Run storage role (OCI block volumes)
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: storage
       tags: [phase1_base]
 
     - name: Run infisical_cli role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: infisical_cli
       tags: [phase1_base]
 
     # === Phase 2: Docker Engine ===
     - name: Run docker role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: docker
       tags: [phase2_docker]
 
     # === Phase 3: Tailscale mesh networking ===
     - name: Run tailscale role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: tailscale
       tags: [phase3_tailscale]
 
@@ -71,24 +71,24 @@
 
     # === Phase 1: Base system setup ===
     - name: Run system_user role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: system_user
       tags: [phase1_base]
 
     - name: Run infisical_cli role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: infisical_cli
       tags: [phase1_base]
 
     # === Phase 2: Docker Engine ===
     - name: Run docker role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: docker
       tags: [phase2_docker]
 
     # === Phase 3: Tailscale mesh networking ===
     - name: Run tailscale role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: tailscale
       tags: [phase3_tailscale]
 
@@ -104,32 +104,48 @@
 
     # === Phase 4: GlusterFS distributed storage (OCI nodes + GCP arbiter) ===
     - name: Run glusterfs role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: glusterfs
-        public: true
       tags: [phase4_glusterfs]
 
     # === Phase 4b: Sync config files to GlusterFS ===
     - name: Sync stack configuration files to GlusterFS
-      ansible.builtin.include_tasks:
-        file: ../roles/glusterfs/tasks/sync-configs.yml
+      ansible.builtin.import_role:
+        name: glusterfs
+        tasks_from: sync-configs
       tags: [phase4_glusterfs, sync-configs]
 
     # === Phase 5: Swarm bootstrap over Tailscale (includes overlay network) ===
     - name: Run swarm role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: swarm
       tags: [phase5_swarm]
 
     # === Phase 6: Portainer bootstrap (management stack + API key for Terraform) ===
+    # The import copies its `when` onto every role task, so other hosts skip
+    # each task. The role's run_once tasks (controller-side Infisical writes,
+    # one of which reads this host's ts_ip fact from phase 5) are evaluated
+    # only for the first active host of the play, so that host must be the
+    # primary manager. CI's inventory-ci.yml lists oci-node-1 first.
+    - name: Check that the primary manager leads the play
+      ansible.builtin.assert:
+        that: ansible_play_hosts[0] == inventory_hostname
+        fail_msg: >-
+          {{ inventory_hostname }} (groups['oci_nodes'][0]) is not the first
+          active host of this play, so the run_once tasks of portainer_bootstrap
+          would be skipped. List the oci_nodes hosts first in the inventory.
+        quiet: true
+      when: inventory_hostname == groups['oci_nodes'][0]
+      tags: [phase6_portainer]
+
     - name: Run portainer_bootstrap role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: portainer_bootstrap
       when: inventory_hostname == groups['oci_nodes'][0]
       tags: [phase6_portainer]
 
     # === Phase 7: Host runtime sync (/opt/stacks + Infisical agent) ===
     - name: Run runtime_sync role
-      ansible.builtin.include_role:
+      ansible.builtin.import_role:
         name: runtime_sync
       tags: [phase7_runtime_sync]
