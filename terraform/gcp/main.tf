@@ -8,7 +8,7 @@ variable "gcp_project" {
 }
 
 variable "tailscale_auth_key" {
-  description = "Tailscale reusable auth key for witness node self-registration at first boot"
+  description = "Single-use, pre-authorized tag:server Tailscale auth key for the witness's first-boot enrollment (expires within an hour; never presented once the node is Running)"
   type        = string
   sensitive   = true
 }
@@ -171,6 +171,22 @@ resource "google_compute_instance" "witness" {
 
       systemctl enable --now tailscaled
       timeout 60 bash -c 'until systemctl is-active --quiet tailscaled && [[ -S /run/tailscale/tailscaled.sock ]]; do sleep 2; done'
+
+      # GCE re-runs this script on every boot. An enrolled witness reconnects on
+      # its own, so wait (up to 60 s) for the backend to settle and never present
+      # the single-use key again once it is Running: by then it is used or expired.
+      backend_state=""
+      for _ in $(seq 1 30); do
+        backend_state="$(tailscale status --json 2>/dev/null | sed -n 's/^[[:space:]]*"BackendState":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        if [[ -n "$${backend_state}" && "$${backend_state}" != "NoState" && "$${backend_state}" != "Starting" ]]; then
+          break
+        fi
+        sleep 2
+      done
+      if [[ "$${backend_state}" == "Running" ]]; then
+        echo "Tailscale backend is already Running; skipping tailscale up."
+        exit 0
+      fi
 
       for attempt in 1 2 3; do
         if tailscale up --authkey='${var.tailscale_auth_key}' --ssh --hostname=swarm-witness --advertise-tags=tag:server --accept-dns=false --timeout=120s; then

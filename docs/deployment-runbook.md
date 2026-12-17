@@ -17,14 +17,14 @@ Before deploying any stack, verify that all infrastructure layers are operationa
 | Tailscale mesh active (CI) | `dagger-pipeline` job connects Tailscale via `tailscale/github-action@v3` — verify `TS_OAUTH_CLIENT_ID` + `TS_OAUTH_SECRET` are set | Set OAuth credentials in GitHub repo secrets |
 | Ansible provisioning complete | SSH into nodes, verify Docker/Tailscale/GlusterFS/Portainer | Re-run `ansible-playbook` |
 | Portainer running | `curl -s http://localhost:9000/api/system/status` returns HTTP 200 | Re-run Ansible `portainer_bootstrap` role |
-| `PORTAINER_ADMIN_PASSWORD` set | `echo $PORTAINER_ADMIN_PASSWORD` is non-empty | `export PORTAINER_ADMIN_PASSWORD='...'` (bcrypt-hashed by Ansible and written to `/stacks/management` during bootstrap) |
+| `PORTAINER_ADMIN_PASSWORD` set | `echo $PORTAINER_ADMIN_PASSWORD` is non-empty | `export PORTAINER_ADMIN_PASSWORD='...'` (its bcrypt hash is generated once by Ansible, written to `/stacks/management`, and reused while it verifies) |
 | Tailscale mesh active | `tailscale status` on each node shows 3 peers | `tailscale up --authkey=...` |
 | GlusterFS mounted | `df -h /mnt/swarm-shared` on OCI nodes | `mount -t glusterfs localhost:/swarm_data /mnt/swarm-shared` |
-| Config files synced | `ls /mnt/swarm-shared/auth/authelia/config/configuration.yml` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` |
+| Config files synced | `ls /mnt/swarm-shared/auth/authelia/config/configuration.yml` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` |
 | Docker Swarm initialized | `docker node ls` shows 3 managers (2 Ready + 1 Ready) | Re-run Ansible `swarm` role |
 | `traefik_proxy` network exists | `docker network ls \| grep traefik_proxy` | `docker network create --driver overlay --attachable traefik_proxy` |
 | Infisical Agent running | `systemctl status infisical-agent` | See [Agent Installation](infisical-workflow.md#installing-the-agent) |
-| `.env` files rendered | `ls /opt/stacks/*/.env` | Re-run `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` |
+| `.env` files rendered | `ls /opt/stacks/*/.env` | Re-run `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` |
 
 ## Deployment Order
 
@@ -59,20 +59,21 @@ Unless noted otherwise, direct CLI examples below assume you are on the primary 
 
 ### Step 0: Management Stack (Ansible)
 
-The management stack (Portainer + Homarr) is deployed automatically by Ansible during Phase 6 of provisioning, with the trusted compose staged onto the primary manager before deploy. If you need to deploy it manually in break-glass mode, either rely on the rendered `/opt/stacks/management/.env` or pass every required variable explicitly:
+The management stack (Portainer + Homarr) is deployed automatically by Ansible during Phase 6 of provisioning, with the trusted compose staged onto the primary manager before deploy. Phase 6 passes exactly the variables listed in `stacks/management/.env.tmpl` (the same set the Infisical Agent renders) and fails before touching the host if any of them is empty. If you need to deploy it manually in break-glass mode, either rely on the rendered `/opt/stacks/management/.env` or pass all five compose variables explicitly:
 
 ```bash
-# Deploy the management stack directly
-BASE_DOMAIN=example.com HOMARR_SECRET_KEY="your-key" TZ=Etc/UTC \
+# Deploy the management stack directly (all five variables are required)
+BASE_DOMAIN=example.com TZ=Etc/UTC \
+  HOMARR_SECRET_KEY="your-key" HOMARR_DB_PASS="your-db-pass" \
   PORTAINER_ADMIN_PASSWORD_HASH='$2b$12$...' \
   docker stack deploy -c /opt/stacks/management/docker-compose.yml management
 ```
 
-> **Note:** `PORTAINER_ADMIN_PASSWORD_HASH` must be a valid bcrypt hash. Generate one with:
+> **Note:** `PORTAINER_ADMIN_PASSWORD_HASH` must be a valid bcrypt hash. Use the value stored in Infisical `/stacks/management`: Phase 6 reuses it while it verifies against `PORTAINER_ADMIN_PASSWORD`, so a fresh hash would only change the `portainer-server` spec and restart it. Only if none is stored, generate one with:
 > ```bash
 > htpasswd -nbB '' 'your-password' | cut -d: -f2
 > ```
-> The Ansible playbook generates this automatically from `PORTAINER_ADMIN_PASSWORD`.
+> Portainer applies the hash only when it creates the admin user on an empty database.
 
 **Verify:**
 ```bash
@@ -111,12 +112,14 @@ Use this responsibility split during bootstrap:
 - **Automation does:** sync static config, render the runtime-managed users database from Infisical, copy it onto GlusterFS, and trigger the auth stack redeploy on the primary manager when that rendered file changes.
 - **You do not need to:** edit `/mnt/swarm-shared/auth/authelia/config/users_database.yml` by hand, paste OIDC secrets into repo YAML files, or manually copy auth config files onto the nodes.
 
-If you are running the normal full bootstrap path (`provision.yml` without phase tags, or the infra orchestrator full reconcile), both `sync-configs` and `phase7_runtime_sync` are already included. The tagged commands below are for targeted/manual convergence and break-glass workflows.
+If you are running the normal full bootstrap path (`provision.yml` without phase tags, or the infra orchestrator full reconcile), both `sync-configs` and `phase7_runtime_sync` are already included. A stacks submodule bump also runs both through the orchestrator: `phase7_runtime_sync` on every node and `sync-configs` on the primary manager (see [Updating a Stack](#updating-a-stack)). The tagged commands below are for targeted/manual convergence and break-glass workflows.
+
+A phase tag runs exactly the role tasks (and notified handlers) of that phase, so these commands change hosts: `phase7_runtime_sync` rewrites `/opt/stacks` and restarts `infisical-agent` on every node it targets, and `sync-configs` overwrites the static config files on GlusterFS. Add `--list-tasks` to preview a command without contacting any host.
 
 **1. Sync config files to GlusterFS:**
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
 # This copies stacks/auth/config/configuration.yml to /mnt/swarm-shared/auth/authelia/config/
 # seeds users_database.yml only if it is missing, syncs the static observability config files,
 # and seeds alertmanager.yml only if the runtime-managed file is not there yet.
@@ -170,7 +173,7 @@ Each user goes directly under `users:`. Add or remove user entries as needed, bu
 If you are **not** already using the normal full bootstrap/orchestrator path, and `phase7_runtime_sync` has not already been converged on this environment, or you changed the agent/helper/template implementation itself, run:
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 After phase 7 is installed once, normal user-database updates do **not** require rerunning Ansible. Update `AUTHELIA_USERS_DATABASE_YAML` in Infisical and the existing Infisical Agent will:
@@ -283,13 +286,17 @@ Use this decision gate before running local/manual fallback commands.
 
 | Condition | Mode | Allowed actions | Controls required | Post-action reconciliation |
 |-----------|------|-----------------|------------------|----------------------------|
-| Terraform Cloud workspaces are reachable, metadata is healthy, and no urgent outage is active | Normal | `orchestrator.yml` execution, Terraform-managed apply paths, health-gated webhook redeploys | Follow cutover checklist prerequisites, run pipeline preflights, keep network policy sync enabled | Verify no drift via planned managed run and document execution reason/output |
+| Terraform Cloud workspaces are reachable, metadata is healthy, and no urgent outage is active | Normal | `orchestrator.yml` execution, Terraform-managed apply paths, health-gated webhook redeploys | Follow cutover checklist prerequisites, run pipeline preflights, keep the TFC `network_access_policy` variable disabled (`{"oci_ssh":{"enabled":false,"source_ranges":[]}}`) | Verify no drift via planned managed run and document execution reason/output |
 | Terraform Cloud control plane unavailable or degraded but service-impacting change is required | Break-Glass | Local `terraform -chdir=... apply` and/or direct `docker stack deploy` fallback commands | Record incident ticket/change record, limit operator set, keep commands scoped to impacted stack(s) only | Re-run normal managed workflow ASAP, confirm drift is cleared, attach evidence to incident record |
-| Portainer API allowlist propagation or webhook automation path is blocked during incident response | Break-Glass | Direct CLI stack deploy or targeted service update commands | Confirm operator SSH source is approved, capture exact commands and timestamps | Reconcile by rerunning managed redeploy and validating webhooks/allowlist behavior |
+| Portainer API allowlist propagation or webhook automation path is blocked during incident response | Break-Glass | Direct CLI stack deploy or targeted service update commands, from a machine on the tailnet | Confirm the operator machine is an approved tailnet device, capture exact commands and timestamps | Reconcile by rerunning managed redeploy and validating webhooks/allowlist behavior |
+| Tailscale coordination plane unavailable (existing tunnels still up) | Wait | Nothing: the orchestrator fails at "Connect to Tailnet" before changing anything, and Swarm, GlusterFS and public 80/443 keep working over established tunnels | Do not open public SSH for this case | Re-run the orchestrator once Tailscale recovers |
+| One node off the tailnet, Tailscale SSH broken, or a node unreachable over Tailscale | Break-Glass | Follow the [SSH break-glass](network-architecture.md#ssh-break-glass) ladder: operator `/32` via `network_policy_sync.sh` (`SHADOW_MODE=true` dry run first) plus a confirmed infra run, then SSH with a CA-signed certificate; serial console for sshd/network failures or the witness | One operator `/32` only, never a broad range; record the window's start and end | Revoke with `network_policy_revoke_ssh.sh` plus a confirmed infra run, confirm `nc -z -w5 <public IP> 22` fails again, then re-run the orchestrator |
 | Routine updates with no control-plane issues | Normal | GitOps webhook path and Terraform `portainer-root` managed apply only | Standard review + validation checks | Confirm expected job chain completed and archive logs/artifacts |
 
 ```bash
 # Local fallback (if not using Terraform Cloud workspaces)
+# terraform/infra reads the Tailscale OAuth client (TAILSCALE_OAUTH_CLIENT_ID/SECRET)
+# from Infisical /infrastructure through the same infisical provider as in TFC.
 terraform -chdir=terraform/infra apply
 terraform -chdir=terraform/portainer-root apply
 ```
@@ -342,7 +349,14 @@ Every stack is linked to the `JoseStud/stacks` Git repository in Portainer with 
 
 1. Push stacks changes to the stacks repo `main` (triggers `stacks-ci.yml` for validation).
 2. Update the stacks submodule pointer in the infra repo and push to `main`.
-3. Infra `orchestrator.yml` detects the stacks gitlink change and runs a full reconcile: it waits for trusted `stacks_sha` checks before preflight mutations, validates secrets, runs `phase7_runtime_sync`, runs `sync-configs`, runs `terraform/portainer-root apply` with the trusted `stacks_sha` selecting the fetched `stacks.yaml`, then redeploys every Portainer-managed stack from Portainer's configured `repository_reference`.
+3. Infra `orchestrator.yml` detects the stacks gitlink change and runs a full reconcile: it waits for trusted `stacks_sha` checks before preflight mutations, validates secrets, runs `phase7_runtime_sync`, runs `sync-configs`, moves `refs/heads/deploy` in the stacks repo to the trusted `stacks_sha` (`stacks-deploy-ref`), runs `terraform/portainer-root apply` against `stacks/stacks.yaml` checked out at that SHA, then redeploys every Portainer-managed stack. Every stack deploys from `refs/heads/deploy`, so the redeploy pulls exactly the trusted commit, and the redeploy stage refuses to fire any webhook unless `refs/heads/deploy` equals `stacks_sha`.
+
+   What the two Ansible runs of a bump change on the hosts:
+
+   - `phase7_runtime_sync` runs on all three nodes (`oci-node-1`, `oci-node-2`, `gcp-witness`). It rewrites `/opt/stacks` to the pinned stacks SHA with rsync `--delete`, which also deletes agent-rendered non-`.env` files such as `*.rendered.yml` until the agent renders them again. It injects the `*.tmpl` placeholders again and restarts `infisical-agent` on every node, on every bump, because rsync restores the un-injected templates each time.
+   - On the primary manager the restarted agent re-renders `management/.env` and runs `docker stack deploy management`; `portainer-server` or `homarr` restart only if their rendered spec differs from what is running. The agent also reruns the auth-users and Alertmanager sync helpers, which rewrite their runtime files on GlusterFS.
+   - `sync-configs` runs on the primary manager only and overwrites `configuration.yml`, `prometheus.yml`, `alert-rules.yml`, `loki-config.yaml` and `promtail.yml` on `/mnt/swarm-shared` from the pinned checkout. The seed-only `users_database.yml` and `alertmanager.yml` are left alone. Running containers pick up the new files only when they restart or reload; the webhook redeploy that follows may leave a service whose spec did not change on its old in-memory config.
+   - No Portainer DB volume, GlusterFS brick, block volume or node-local database contents are touched.
 4. Health gates use manifest dependencies and manifest order: Gateway is checked first (`gateway-health.<BASE_DOMAIN>/healthz`), then Auth, then the remaining Portainer-managed stacks. The Ansible-managed `management` stack stays outside this webhook flow.
 
 Trusted `stacks_sha` means:
@@ -363,6 +377,8 @@ WEBHOOK_URLS="<url1>,<url2>,<url3>" ./scripts/portainer-webhook.sh
 ```
 
 > No API key or `ENDPOINT_ID` needed — each webhook URL is natively bound to one specific stack in Portainer. Webhook traffic reaches Portainer over the Tailscale mesh (no public Traefik route).
+
+> Every webhook, manual or automated (including the runtime agent's `/usr/local/bin/portainer-stack-webhook` helper), redeploys the compose file from the commit at `refs/heads/deploy` in `JoseStud/stacks`, which is the last trusted `stacks_sha` an orchestrator run advanced it to. A newer commit on stacks `main` is not deployed until an orchestrator run trusts it.
 
 ### Via CLI (direct Swarm commands)
 
@@ -389,7 +405,21 @@ Stacks are now managed declaratively via the `portainer` Terraform module. To ad
 
 The webhook URL is written to Infisical `/deployments` as `WEBHOOK_URL_<STACK_NAME>` and appended to the combined `PORTAINER_WEBHOOK_URLS` secret.
 
-If `terraform/portainer-root apply` runs with `stacks_sha` set, Terraform uses that SHA to fetch `stacks.yaml` while Portainer still tracks its configured `repository_reference` (default `refs/heads/main`). On infra-repo push runs, the orchestrator resolves `HEAD:stacks`, mirrors that trusted checkout to `/opt/stacks`, and uses the same SHA to select the manifest consumed during the Portainer apply. Subsequent webhook redeploys follow Portainer's configured Git ref, not an immutable commit pin.
+Portainer stacks track `repository_reference`, which defaults to `refs/heads/deploy`. Only automation moves that branch: after `stacks-sha-trust` passes, the orchestrator's `stacks-deploy-ref` stage force-moves it to the trusted `stacks_sha` (forwards on a gitlink bump, backwards on a gitlink revert) with a GitHub App installed only on the stacks repo (`STACKS_DEPLOY_APP_ID` and `STACKS_DEPLOY_APP_PRIVATE_KEY` in Infisical `/management`), then reads it back. Terraform reads `stacks.yaml` from the local `stacks` checkout (`portainer-apply` checks out `stacks_sha` first), never over HTTP. So the manifest, `/opt/stacks`, the GlusterFS configs and every webhook redeploy come from the same trusted commit.
+
+The plan fails, instead of destroying stacks, when the manifest is missing or unparsable, is not `version: 1`, has no `portainer_managed` stack, has a managed stack with a blank `compose_path`, or has a managed stack without an env map in `terraform/portainer/main.tf`.
+
+**Break-glass (local apply or a manual `deploy` move):**
+
+- A local `terraform -chdir=terraform/portainer-root apply` reads your local `stacks/stacks.yaml` and points stacks at `refs/heads/deploy`. Put the submodule at the `deploy` commit first, otherwise a stack whose compose file is not yet at `deploy` fails to create:
+
+  ```bash
+  git -C stacks fetch origin deploy && git -C stacks checkout FETCH_HEAD
+  ```
+
+- `stacks_sha` and the old manifest URL/token variables no longer exist; passing them is an undeclared-variable error. `stacks_manifest_path` optionally points at another `stacks.yaml`.
+- A ruleset lets only that GitHub App update `refs/heads/deploy`. To move it by hand, mint an installation token for the App, or temporarily edit the ruleset and restore it afterwards. Normally rerun the orchestrator instead (`workflow_dispatch` with `force_health_redeploy: true`): it moves `deploy` back to the trusted `HEAD:stacks`.
+- To deploy from `main` again without reverting the code: `terraform -chdir=terraform/portainer-root apply -var repository_reference=refs/heads/main`. Each stack is updated in place; webhooks and `WEBHOOK_URL_*` values stay the same.
 
 ### Updating Secrets
 
@@ -429,13 +459,75 @@ For a full stack rollback, you'll need to redeploy with the previous docker-comp
 git -C stacks checkout HEAD~1 -- <stack>/docker-compose.yml
 
 # Re-sync the host runtime copy, then re-deploy from /opt/stacks
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 docker stack deploy -c /opt/stacks/<stack>/docker-compose.yml <stack>
 
 # Don't forget to restore the current version after
 git -C stacks checkout main -- <stack>/docker-compose.yml
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
+
+## Reset or Restore Portainer
+
+Phase 6 never deletes Portainer data on its own. If Portainer stays unhealthy after the deploy, the run fails with the Swarm task states and the message `No stack, service or volume was removed`. First look on the primary manager (`app-worker-1`) over SSH: `docker service ps management_portainer-server --no-trunc` and `docker service logs management_portainer-server --tail 100`. Keep that output private; it can contain webhook IDs. Many faults (an OOM loop, a bad image) are fixed by a stacks-repo change plus a normal Phase 6 run, which redeploys over the existing data.
+
+### When to reset
+
+Reset only when the database itself is unrecoverable, for example a crash loop on database migration or corruption. A reset rebuilds Portainer from an empty database. It loses the Git-backed stacks, webhooks, license, agent endpoint and API tokens until they are recreated below.
+
+The reset is local-only. The orchestrator passes no extra-vars to `ansible-playbook`, so it can never trigger one.
+
+### Run the reset
+
+From the repository root, with a valid SSH certificate and `INFISICAL_PROJECT_ID` exported, run Phase 6 with the same nested `infisical run` as `.github/scripts/stages/ansible_run.sh`:
+
+```bash
+ANSIBLE_ROLES_PATH=ansible/roles \
+  infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/infrastructure -- \
+  infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/stacks/management -- \
+  ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml \
+    --tags phase6_portainer -e portainer_force_reset=true
+```
+
+On the primary manager the role then:
+
+1. Checks that the `management_portainer_db` volume exists. If it does not, it reports `nothing to reset` and deploys normally.
+2. Removes only the `management_portainer-server` service. `homarr`, `homarr-db` and `portainer-agent` keep running.
+3. Waits until no container references the volume.
+4. Writes `/mnt/app_data/backups/portainer/management_portainer_db-<YYYYmmddTHHMMSSZ>.tar.gz`. The directory is `root:root` `0700` and the file `root:root` `0600`, because the database holds stack environment values, the admin hash and API token digests. The archive is on the block volume, so the daily OCI backups cover it.
+5. Lists the archive with `tar -tzf`, and only then runs `docker volume rm management_portainer_db`.
+6. Deploys the stack normally. `portainer-server` initializes an empty database with the admin hash from `/stacks/management` and the role creates the `primary` agent endpoint. The stored API key now gets 401, so the key rotates and is written to `/management`.
+
+If any step up to the archive check fails, the role stops, the volume stays in place, and re-running Phase 6 without the flag recreates `portainer-server` on the existing data.
+
+After a successful reset, recreate the Terraform-managed objects (stacks, webhooks and the `/deployments` `WEBHOOK_URL_*` secrets, license):
+
+```bash
+terraform -chdir=terraform/portainer-root apply
+```
+
+Review the plan before applying: it should recreate the stacks that no longer exist in Portainer. Reset archives are not pruned automatically; delete old ones by hand.
+
+### Restore an archive
+
+On the primary manager (`app-worker-1`), as root:
+
+```bash
+# Stop Portainer and wait until no container uses its volume
+docker service rm management_portainer-server
+while [ -n "$(docker ps -a --filter volume=management_portainer_db -q)" ]; do sleep 5; done
+
+# Replace the current (post-reset) database with the archived one
+docker volume rm management_portainer_db
+docker volume create management_portainer_db
+tar -xzf /mnt/app_data/backups/portainer/management_portainer_db-<YYYYmmddTHHMMSSZ>.tar.gz \
+  -C "$(docker volume inspect --format '{{.Mountpoint}}' management_portainer_db)"
+```
+
+Then, from the repository root:
+
+1. Re-run Phase 6 **without** `-e portainer_force_reset=true` (same command as above). It recreates `portainer-server` on the restored data. The restored database keeps the admin password it had when it was archived, and an API key that no longer verifies is rotated again.
+2. Re-apply `terraform -chdir=terraform/portainer-root apply`, because webhook IDs created after the reset differ from the restored ones.
 
 ## Troubleshooting
 
@@ -522,7 +614,7 @@ sudo systemctl restart systemd-resolved
 The Ansible `phase2_docker` role now enforces this automatically on OCI Ubuntu workers, so rerunning that phase is the durable fix:
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker
 ```
 
 ### Loki Crash Loop After OOM or Hard Reboot

@@ -104,6 +104,19 @@ class TestComputeAnsibleTags:
         ])
         assert tags == "phase1_base"
 
+    def test_infisical_cli_role_maps_to_phase1(self):
+        assert compute_ansible_tags([
+            "ansible/roles/infisical_cli/tasks/main.yml",
+        ]) == "phase1_base"
+
+    def test_all_phase1_roles_deduped(self):
+        tags = compute_ansible_tags([
+            "ansible/roles/system_user/tasks/main.yml",
+            "ansible/roles/storage/tasks/main.yml",
+            "ansible/roles/infisical_cli/tasks/main.yml",
+        ])
+        assert tags == "phase1_base"
+
     def test_multiple_phases(self):
         tags = compute_ansible_tags([
             "ansible/roles/glusterfs/tasks/main.yml",

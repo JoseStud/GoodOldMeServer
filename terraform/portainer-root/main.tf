@@ -63,20 +63,15 @@ variable "repository_url" {
 }
 
 variable "repository_reference" {
-  description = "Git reference to deploy from"
+  description = "Git reference Portainer deploys from. The orchestrator's stacks-deploy-ref stage keeps refs/heads/deploy at the trusted STACKS_SHA."
   type        = string
-  default     = "refs/heads/main"
+  default     = "refs/heads/deploy"
 }
 
-variable "stacks_sha" {
-  description = "Optional immutable stacks repository commit SHA that overrides stacks_manifest_url only"
+variable "stacks_manifest_path" {
+  description = "Optional path to stacks.yaml. Defaults to the stacks submodule checkout at the repository root; put the submodule at the deploy commit before a local plan."
   type        = string
   default     = null
-
-  validation {
-    condition     = var.stacks_sha == null || can(regex("^[0-9a-f]{40}$", var.stacks_sha))
-    error_message = "stacks_sha must be null or a 40-character lowercase hexadecimal commit SHA."
-  }
 }
 
 variable "git_username" {
@@ -92,32 +87,17 @@ variable "git_password" {
   sensitive   = true
 }
 
-variable "stacks_manifest_url" {
-  description = "URL of the stacks manifest (stacks.yaml) used by the Portainer module"
-  type        = string
-  default     = "https://raw.githubusercontent.com/JoseStud/stacks/main/stacks.yaml"
-}
-
-variable "stacks_manifest_token" {
-  description = "Optional bearer token used to fetch a private stacks manifest URL"
-  type        = string
-  default     = null
-  sensitive   = true
-}
-
 # Modules
 module "portainer" {
-  source                = "../portainer"
-  endpoint_id           = var.portainer_endpoint_id
-  repository_url        = var.repository_url
-  repository_reference  = var.repository_reference
-  stacks_sha            = var.stacks_sha
-  infisical_project_id  = var.infisical_project_id
-  git_username          = var.git_username
-  git_password          = var.git_password
-  stacks_manifest_url   = var.stacks_manifest_url
-  stacks_manifest_token = var.stacks_manifest_token
-  license_key           = local.secrets.portainer_license_key
+  source               = "../portainer"
+  endpoint_id          = var.portainer_endpoint_id
+  repository_url       = var.repository_url
+  repository_reference = var.repository_reference
+  stacks_manifest_path = var.stacks_manifest_path
+  infisical_project_id = var.infisical_project_id
+  git_username         = var.git_username
+  git_password         = var.git_password
+  license_key          = local.secrets.portainer_license_key
 }
 
 # Outputs

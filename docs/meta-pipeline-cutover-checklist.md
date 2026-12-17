@@ -9,12 +9,12 @@ These values are managed by automation after bootstrap and are not operator-owne
 
 | Item | Requirement | Owner | Notes | Checkbox |
 |------|-------------|-------|-------|----------|
-| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Required | Platform | Rewritten on every bootstrap run from `PORTAINER_ADMIN_PASSWORD` (bcrypt). Do not set manually. | [ ] |
+| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Required | Platform | Generated once from `PORTAINER_ADMIN_PASSWORD` (bcrypt) and rewritten only when missing or mismatched with it. Do not set manually. | [ ] |
 | `/management/PORTAINER_URL` | Required | Platform | Written after Portainer bootstrap. Do not set manually. | [ ] |
 | `/management/PORTAINER_API_URL` | Required | Platform | Written after Portainer bootstrap. Do not set manually. | [ ] |
 | `/management/PORTAINER_API_KEY` | Required | Platform | Repaired/rotated as needed during bootstrap. Do not set manually. | [ ] |
 | `/deployments/PORTAINER_WEBHOOK_URLS` + `/deployments/WEBHOOK_URL_*` | Required | Platform | Rewritten by Portainer Terraform apply. Do not edit manually. | [ ] |
-| `TF_VAR_network_access_policy` (TFC env var) | Required | Platform | Auto-updated by `.github/scripts/network/sync_network_access_policy.sh`. | [ ] |
+| ~~`TF_VAR_network_access_policy` (TFC env var)~~ | ~~Required~~ | ~~Platform~~ | No longer auto-managed: no pipeline stage writes it. It is an operator-managed break-glass value; see [section 4](#4-terraform-cloud-workspace-variables). | N/A |
 | ~~`/stacks/management/PORTAINER_AUTOMATION_ALLOWED_CIDRS`~~ | ~~Required~~ | ~~Security~~ | Removed — portainer-api Traefik route deleted; CI uses Tailscale IP, no IP allowlist. | N/A |
 
 ## 1) Infra Repo: GitHub Actions Variables (`vars.*`)
@@ -57,7 +57,8 @@ Stacks deployments are triggered by updating the submodule pointer in the infra 
 | Item | Requirement | Owner | Notes | Checkbox |
 |------|-------------|-------|-------|----------|
 | `infisical_project_id` (Terraform var) | Required | Platform | Must match GitHub `INFISICAL_PROJECT_ID`. | [ ] |
-| `TF_VAR_network_access_policy` (env var JSON) | Required | Security | `oci_ssh.source_ranges` IPv4 only. `portainer_api` key removed — Portainer API uses Tailscale IP; no public allowlist. | [ ] |
+| `TF_VAR_network_access_policy` (env var JSON) | Required | Security | Set to `{"oci_ssh":{"enabled":false,"source_ranges":[]}}`. Operator-managed break-glass: enable it only for an operator `/32` during an SSH break-glass window ([SSH break-glass](network-architecture.md#ssh-break-glass)); no pipeline stage writes it. `oci_ssh.source_ranges` IPv4 only. `portainer_api` key removed — Portainer API uses Tailscale IP; no public allowlist. | [ ] |
+| Tailscale OAuth client in Infisical `/infrastructure` (`TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`) | Required | Security | Only the `auth_keys` write scope and tag `tag:server`. The `terraform/infra` tailscale provider uses it to create one single-use enrollment key per instance; a missing key fails the plan. | [ ] |
 | Infisical provider auth variables | Required | Security | For example `INFISICAL_TOKEN` in attached variable set. | [ ] |
 | OCI provider auth (`auth = "SecurityToken"`) | Required | Security | Ensure workspace has valid OCI auth variables. | [ ] |
 | `TFC_GCP_PROVIDER_AUTH=true` (env var) | Required | Security | Enables TFC dynamic credentials for GCP. | [ ] |
@@ -71,9 +72,9 @@ Stacks deployments are triggered by updating the submodule pointer in the infra 
 |------|-------------|-------|-------|----------|
 | `infisical_project_id` (Terraform var) | Required | Platform | Must match GitHub `INFISICAL_PROJECT_ID`. | [ ] |
 | `portainer_endpoint_id` | Optional | Platform | Defaults to `1` when omitted. | [ ] |
-| `repository_url` / `repository_reference` | Optional | Platform | Needed only for non-default git source/ref. | [ ] |
+| `repository_url` / `repository_reference` | Optional | Platform | Needed only for non-default git source/ref. `repository_reference` defaults to `refs/heads/deploy`, which the orchestrator's stacks-deploy-ref stage keeps at the trusted `stacks_sha`; do not override it in the workspace. | [ ] |
 | `git_username` / `git_password` | Optional | Security | Needed only for private stacks repo auth. | [ ] |
-| `stacks_manifest_url` / `stacks_manifest_token` | Optional | Security | Needed only for private manifest endpoint. | [ ] |
+| `stacks_manifest_path` | Optional | Platform | Defaults to `stacks/stacks.yaml` in the checkout (pinned to `stacks_sha` by portainer-apply); the manifest is never fetched over HTTP. Delete any leftover `stacks_sha` or manifest URL/token workspace variables: they are no longer declared. | [ ] |
 | Infisical provider auth variables | Required | Security | For example `INFISICAL_TOKEN`. | [ ] |
 | Terraform execution can reach `PORTAINER_API_URL` | Required | Platform | Validate reachability before apply. | [ ] |
 | Workspace `operations=false` | Required | Platform | Portainer workspace runs local Terraform CLI apply path. | [ ] |
@@ -90,8 +91,8 @@ Stacks deployments are triggered by updating the submodule pointer in the infra 
 |------|-------------|-------|-------|----------|
 | Run `validate-planner-contracts.yml`, `validate-terraform.yml`, and `validate-ansible.yml` and confirm their key jobs pass | Required | Operator | Let normal PR/push automation run them before the first orchestrator execution. | [ ] |
 | Verify `stacks-ci.yml` passes in stacks repo | Required | Platform | Repo-level validation must pass before dispatching the full reconcile. Checks-only, statuses-only, or mixed GitHub CI models are all valid as long as at least one signal is published for the dispatched SHA and every published signal is green. | [ ] |
-| Verify `ubuntu-latest` runner deterministic dual-stack egress | Required | Platform | `curl -4 https://api.ipify.org` and `curl -6 https://api64.ipify.org` from runner. | [ ] |
+| Verify the tailnet SSH policy for CI | Required | Security | Every node is tagged `tag:server` (key expiry disabled), and the tailnet policy lets `tag:ci` reach `tag:server` over Tailscale SSH as `ubuntu` and `debian`. Ansible has no public-IPv4 path. | [ ] |
 | Merge a representative infra change to `main` | Required | Operator | A change under `terraform/infra`, `terraform/oci`, or `terraform/gcp` should trigger `orchestrator.yml` automatically and start the infra run sequence. | [ ] |
 | Confirm/apply infra run in Terraform Cloud UI when prompted | Required | Operator | Required because Auto Apply is disabled. | [ ] |
-| Confirm dispatch path validates `schema_version=v5` and waits for trusted `stacks_sha` checks | Required | Platform | `stacks-sha-trust` should pass before any preflight mutations or later stack-consuming stages, including network policy sync, host sync, and config sync. | [ ] |
+| Confirm dispatch path validates `schema_version=v5` and waits for trusted `stacks_sha` checks | Required | Platform | `stacks-sha-trust` should pass before any preflight mutations or later stack-consuming stages, including host sync and config sync. | [ ] |
 | Ensure CI governance checks are required | Required | Platform | Include `Lint GitHub Actions / lint`, `Validate Planner Contracts / bootstrap-query-tools-smoke`, `Validate Terraform / terraform-fmt`, `Validate Terraform / terraform-validate`, `Validate Ansible / ansible-validate`, and `Test CI Pipeline / pytest` in required PR checks. **Do not** require `Validate Planner Contracts / stacks-sha-trust` or `Validate Terraform / tfc-speculative-plan` on PRs: both bind the `Jux` environment, whose deployment branch policy only admits `main`, so they run on pushes to `main` only and are skipped elsewhere. The orchestrator re-runs the stacks trust gate (with `WAIT_FOR_SUCCESS=true`) before any mutation. | [ ] |

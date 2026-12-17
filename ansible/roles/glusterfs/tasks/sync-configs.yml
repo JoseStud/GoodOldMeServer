@@ -1,6 +1,6 @@
 ---
 # Sync configuration files from the repository to GlusterFS shared storage.
-# Run: ansible-playbook playbooks/provision.yml --tags sync-configs
+# Run: ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
 #
 # These config files are bind-mounted by Docker Swarm stacks.
 # They must exist on GlusterFS before the stacks are deployed.

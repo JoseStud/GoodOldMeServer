@@ -5,29 +5,139 @@
 #
 # This role runs ONLY on the first OCI manager node (the Swarm leader).
 # Prerequisites: Docker Swarm initialized, GlusterFS mounted, traefik_proxy network exists.
+#
+# Safety rules (public Actions logs, live nodes):
+# - The role never removes the management stack, the Portainer server service
+#   or its data volume unless the operator passes -e portainer_force_reset=true,
+#   and then only after a verified archive.
+# - Every task that carries the admin password, the admin hash, a JWT, an API
+#   key or a Homarr secret runs with no_log. Failure messages carry only step
+#   names, HTTP/exit codes, counts and Swarm task states.
+# - Controller-side tasks (delegate_to: localhost) do not use run_once. Every
+#   task is already gated on groups['oci_nodes'][0], so each runs exactly once,
+#   and the role behaves the same under include_role and import_role (with
+#   run_once, an imported task would be evaluated only for the play's first
+#   host and silently skipped when that host is not oci_nodes[0]).
 
 # ──────────────────────────────────────────────
-# Deploy the management stack
+# Input contract (controller only, before any host change)
 # ──────────────────────────────────────────────
+# The management deploy environment is exactly the variable set the runtime
+# Infisical agent renders from the trusted stacks/management/.env.tmpl. No
+# defaults: a missing value fails here instead of deploying a blank one.
 
-- name: Check if management stack is already deployed
-  ansible.builtin.command: docker stack services management --format "{{ '{{' }}.Name{{ '}}' }}"
-  register: management_stack_check
-  ignore_errors: true
-  changed_when: false
+- name: Read management variable names from the trusted env template
+  ansible.builtin.set_fact:
+    portainer_env_keys: "{{ lookup('ansible.builtin.file', portainer_env_template_source_path) | regex_findall('(?m)^([A-Z][A-Z0-9_]*)=') | unique }}"
   when: inventory_hostname == groups['oci_nodes'][0]
 
-# ──────────────────────────────────────────────
-# Generate bcrypt hash for the admin password
-# ──────────────────────────────────────────────
-# Portainer's --admin-password flag accepts a bcrypt hash at startup,
-# which is safer than POST-ing the plaintext to /api/users/admin/init
-# because the password never travels over HTTP (even on localhost).
+- name: Fail when the management env template declares no variables
+  ansible.builtin.fail:
+    msg: >-
+      No KEY= lines found in {{ portainer_env_template_source_path }}.
+      Refusing to deploy the management stack without its variable contract.
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_env_keys | length == 0
 
-- name: Generate bcrypt hash of admin password
+# The admin hash is resolved below (reused or generated); every other
+# template variable comes from the controller environment.
+- name: Find missing management inputs in the controller environment
+  ansible.builtin.set_fact:
+    portainer_stack_env_names: "{{ portainer_env_keys | reject('equalto', 'PORTAINER_ADMIN_PASSWORD_HASH') | list }}"
+    portainer_missing_inputs: >-
+      {{ (portainer_env_keys | reject('equalto', 'PORTAINER_ADMIN_PASSWORD_HASH') | list)
+         | zip(query('ansible.builtin.env', *(portainer_env_keys | reject('equalto', 'PORTAINER_ADMIN_PASSWORD_HASH') | list)) | map('trim'))
+         | selectattr(1, 'equalto', '') | map(attribute=0) | list
+         + ([] if (portainer_admin_password | trim | length > 0) else ['PORTAINER_ADMIN_PASSWORD']) }}
+  when: inventory_hostname == groups['oci_nodes'][0]
+  no_log: true
+
+- name: Fail when management inputs are missing
+  ansible.builtin.fail:
+    msg: >-
+      Missing or empty controller environment variable(s): {{ portainer_missing_inputs | join(', ') }}.
+      Phase 6 reads them from Infisical /infrastructure and /stacks/management
+      (see docs/ansible.md, Phase 6). Nothing was changed on the host.
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_missing_inputs | length > 0
+
+# ──────────────────────────────────────────────
+# Resolve the admin password hash
+# ──────────────────────────────────────────────
+# Portainer reads --admin-password only when it creates the admin user on an
+# empty database. Reusing the stored hash keeps the portainer-server service
+# spec stable, so re-runs with unchanged inputs restart nothing. The stored
+# hash is reused when recomputing bcrypt over PORTAINER_ADMIN_PASSWORD with the
+# stored variant, cost and salt reproduces it exactly. Any error while
+# recomputing counts as a mismatch and a new hash is generated.
+
+- name: Parse the stored admin password hash
+  ansible.builtin.set_fact:
+    portainer_admin_hash_candidate: "{{ portainer_admin_hash_stored }}"
+    portainer_admin_hash_parts: "{{ portainer_admin_hash_stored | regex_search('^\\$(2[aby])\\$(\\d{2})\\$([./A-Za-z0-9]{22})([./A-Za-z0-9]{31})$', '\\1', '\\2', '\\3') | default([], true) }}"
+    portainer_admin_hash_recomputed: ""
+  vars:
+    portainer_admin_hash_stored: "{{ lookup('ansible.builtin.env', 'PORTAINER_ADMIN_PASSWORD_HASH') | trim }}"
+  when: inventory_hostname == groups['oci_nodes'][0]
+  no_log: true
+
+- name: Verify the stored admin password hash
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_admin_hash_parts | length == 3
+  block:
+    - name: Recompute bcrypt with the stored hash's variant, cost and salt
+      ansible.builtin.set_fact:
+        portainer_admin_hash_recomputed: "{{ portainer_admin_password | password_hash('bcrypt', salt=portainer_admin_hash_parts[2], rounds=portainer_admin_hash_parts[1] | int, ident=portainer_admin_hash_parts[0]) }}"
+      no_log: true
+  rescue:
+    - name: Treat an unverifiable stored admin password hash as a mismatch
+      ansible.builtin.set_fact:
+        portainer_admin_hash_recomputed: ""
+      no_log: true
+
+- name: Reuse the stored admin password hash
+  ansible.builtin.set_fact:
+    portainer_admin_password_hash: "{{ portainer_admin_hash_candidate }}"
+    portainer_admin_hash_mode: reused
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_admin_hash_recomputed | length > 0
+    - portainer_admin_hash_recomputed == portainer_admin_hash_candidate
+  no_log: true
+
+- name: Generate a new admin password hash
   ansible.builtin.set_fact:
     portainer_admin_password_hash: "{{ portainer_admin_password | password_hash('bcrypt', rounds=portainer_bcrypt_rounds) }}"
-  when: inventory_hostname == groups['oci_nodes'][0]
+    portainer_admin_hash_mode: generated
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_admin_hash_mode | default('') != 'reused'
+  no_log: true
+
+# Persist a new hash before the deploy so Infisical (and thus the agent's next
+# render) and the deployed service spec agree even if a later task fails.
+- name: Write PORTAINER_ADMIN_PASSWORD_HASH to Infisical
+  ansible.builtin.command:
+    argv:
+      - infisical
+      - secrets
+      - set
+      - "PORTAINER_ADMIN_PASSWORD_HASH={{ portainer_admin_password_hash }}"
+      - --env=prod
+      - --path=/stacks/management
+      - "--projectId={{ infisical_project_id }}"
+    expand_argument_vars: false
+  delegate_to: localhost
+  become: false
+  register: infisical_hash_result
+  changed_when: infisical_hash_result.rc == 0
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_admin_hash_mode == 'generated'
+    - infisical_project_id | length > 0
   no_log: true
 
 - name: Set candidate API key from environment
@@ -35,6 +145,10 @@
     portainer_api_key_candidate: "{{ lookup('env', 'PORTAINER_API_KEY') | default('', true) | trim }}"
   when: inventory_hostname == groups['oci_nodes'][0]
   no_log: true
+
+# ──────────────────────────────────────────────
+# Stage the trusted compose on the primary manager
+# ──────────────────────────────────────────────
 
 - name: Ensure management runtime directory exists
   ansible.builtin.file:
@@ -60,53 +174,108 @@
 # automation accesses Portainer directly via the Tailscale IP — no public
 # route or IP allowlist is needed.
 # ──────────────────────────────────────────────
-# Pre-deploy cleanup: remove stale stack + volume when Portainer is unhealthy
+# Explicit Portainer reset (operator-only)
 # ──────────────────────────────────────────────
-# If a prior CI run left the management stack deployed but Portainer crashed
-# (e.g. corrupt DB from a partially-migrated environment 1 record), the local
-# portainer_db volume persists across redeploys and causes the same crash loop.
-# Detect this and clean up before deploying so Portainer gets a fresh DB.
+# There is no automatic reset: an unhealthy Portainer fails the readiness gate
+# below and keeps its data. With -e portainer_force_reset=true the role removes
+# only the Portainer server service (homarr, homarr-db and portainer-agent keep
+# running), archives the data volume, verifies the archive and only then
+# removes the volume. The normal deploy then recreates portainer-server on an
+# empty database. See docs/deployment-runbook.md "Reset or Restore Portainer".
 
-- name: Check if Portainer API is currently healthy (pre-deploy)
-  ansible.builtin.uri:
-    url: "{{ portainer_api_url }}/system/status"
-    method: GET
-    status_code: [200]
-    validate_certs: false
-  register: portainer_pre_health
-  failed_when: false
-  when: inventory_hostname == groups['oci_nodes'][0]
-
-- name: Remove unhealthy management stack before clean redeploy
-  ansible.builtin.command: docker stack rm management
-  register: stack_rm_result
-  changed_when: stack_rm_result.rc == 0
-  failed_when: false
+- name: Reset Portainer data on explicit request
   when:
     - inventory_hostname == groups['oci_nodes'][0]
-    - management_stack_check.rc | default(1) == 0
-    - portainer_pre_health.status | default(0) != 200
+    - portainer_force_reset | bool
+  block:
+    - name: Look up the Portainer data volume
+      ansible.builtin.command: docker volume inspect --format "{{ '{{' }}.Mountpoint{{ '}}' }}" {{ portainer_db_volume }}
+      register: portainer_reset_volume
+      changed_when: false
+      failed_when:
+        - portainer_reset_volume.rc != 0
+        - "'no such volume' not in (portainer_reset_volume.stderr | lower)"
 
-- name: Wait for management stack services to fully stop
-  ansible.builtin.command: >
-    docker service ls --filter label=com.docker.stack.namespace=management -q
-  register: management_services_remaining
-  until: management_services_remaining.stdout | trim == ''
-  retries: 24
-  delay: 5
-  changed_when: false
-  when:
-    - inventory_hostname == groups['oci_nodes'][0]
-    - stack_rm_result is not skipped
-    - stack_rm_result.rc | default(1) == 0
+    - name: Report that there is nothing to reset
+      ansible.builtin.debug:
+        msg: "portainer_force_reset=true: volume {{ portainer_db_volume }} does not exist on {{ inventory_hostname }}; nothing to reset. Continuing with the normal deploy."
+      when: portainer_reset_volume.rc != 0
 
-- name: Remove stale Portainer data volume for clean redeploy
-  ansible.builtin.command: docker volume rm management_portainer_db
-  failed_when: false
-  changed_when: true
-  when:
-    - inventory_hostname == groups['oci_nodes'][0]
-    - portainer_pre_health.status | default(0) != 200
+    - name: Archive and remove the Portainer data volume
+      when: portainer_reset_volume.rc == 0
+      block:
+        - name: Check whether the Portainer server service exists
+          ansible.builtin.command: docker service ls --filter name={{ portainer_server_service }} --format "{{ '{{' }}.Name{{ '}}' }}"
+          register: portainer_reset_service
+          changed_when: false
+
+        - name: Remove only the Portainer server service
+          ansible.builtin.command: docker service rm {{ portainer_server_service }}
+          changed_when: true
+          when: portainer_server_service in portainer_reset_service.stdout_lines
+
+        - name: Wait until no container references the Portainer data volume
+          ansible.builtin.command: docker ps -a --filter volume={{ portainer_db_volume }} -q
+          register: portainer_reset_containers
+          until: portainer_reset_containers.stdout | trim == ''
+          retries: 24
+          delay: 5
+          changed_when: false
+
+        - name: Ensure the Portainer reset archive directory exists
+          ansible.builtin.file:
+            path: "{{ portainer_reset_backup_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Set the Portainer reset archive path
+          ansible.builtin.set_fact:
+            portainer_reset_archive: "{{ portainer_reset_backup_dir }}/{{ portainer_db_volume }}-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}.tar.gz"
+
+        # Host-side tar (no helper image pull); the archive is listed with tar -tzf below.
+        - name: Archive the Portainer data volume  # noqa: command-instead-of-module
+          ansible.builtin.command: tar -czf {{ portainer_reset_archive }} -C {{ portainer_reset_volume.stdout | trim }} .
+          changed_when: true
+
+        - name: Restrict the Portainer reset archive to root
+          ansible.builtin.file:
+            path: "{{ portainer_reset_archive }}"
+            owner: root
+            group: root
+            mode: "0600"
+
+        - name: Verify the Portainer reset archive  # noqa: command-instead-of-module
+          ansible.builtin.command: tar -tzf {{ portainer_reset_archive }}
+          register: portainer_reset_archive_list
+          changed_when: false
+          failed_when: >-
+            portainer_reset_archive_list.rc != 0
+            or portainer_reset_archive_list.stdout_lines | length == 0
+
+        - name: Remove the Portainer data volume after a verified archive
+          ansible.builtin.command: docker volume rm {{ portainer_db_volume }}
+          changed_when: true
+
+        - name: Report the Portainer reset archive
+          ansible.builtin.debug:
+            msg: "Portainer reset: {{ portainer_db_volume }} archived to {{ portainer_reset_archive }} ({{ portainer_reset_archive_list.stdout_lines | length }} entries) and removed. Re-apply terraform/portainer-root after this run."
+      rescue:
+        - name: Fail without removing the Portainer data volume
+          ansible.builtin.fail:
+            msg: >-
+              Portainer reset aborted at step '{{ ansible_failed_task.name }}'.
+              The {{ portainer_db_volume }} volume was not removed and is intact.
+              Re-running phase 6 without -e portainer_force_reset=true recreates
+              {{ portainer_server_service }} on the existing data.
+
+# ──────────────────────────────────────────────
+# Deploy the management stack
+# ──────────────────────────────────────────────
+# docker stack deploy is convergent, so deploying over an unhealthy Portainer
+# is safe and often the fix (image bump, memory limit). The readiness waits
+# below are the health gate.
 
 - name: Ensure shared Traefik overlay network exists
   community.docker.docker_network:
@@ -122,14 +291,19 @@
     --compose-file {{ portainer_compose_path }}
     --with-registry-auth
     management
-  environment:
-    BASE_DOMAIN: "{{ portainer_base_domain }}"
-    HOMARR_SECRET_KEY: "{{ lookup('env', 'HOMARR_SECRET_KEY') | default('changeme', true) }}"
-    TZ: "{{ lookup('env', 'TZ') | default('Etc/UTC', true) }}"
-    PORTAINER_ADMIN_PASSWORD_HASH: "{{ portainer_admin_password_hash }}"
+  environment: "{{ dict(portainer_stack_env_names | zip(query('ansible.builtin.env', *portainer_stack_env_names))) | combine({'PORTAINER_ADMIN_PASSWORD_HASH': portainer_admin_password_hash}) }}"
   register: stack_deploy_result
   changed_when: "'Creating service' in stack_deploy_result.stdout or 'Updating service' in stack_deploy_result.stdout"
+  failed_when: false
   when: inventory_hostname == groups['oci_nodes'][0]
+  no_log: true
+
+- name: Fail when the management stack deploy fails
+  ansible.builtin.fail:
+    msg: "docker stack deploy management failed with exit code {{ stack_deploy_result.rc }}. Inspect it over SSH on {{ inventory_hostname }}; its output is not logged because it may contain secrets."
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - stack_deploy_result.rc | default(0) != 0
 
 # ──────────────────────────────────────────────
 # Wait for Portainer API to become ready
@@ -141,40 +315,73 @@
 # authentication using an atomic re-auth shell task that tolerates
 # any intermediate server restarts.
 
-- name: Wait for portainer-agent to have a Running task
-  ansible.builtin.shell:
-    cmd: >
-      docker service ps management_portainer-agent
-      --filter desired-state=Running
-      --format '{{ '{{' }}.CurrentState{{ '}}' }}'
-      | grep -q '^Running'
-    executable: /bin/bash
-  register: agent_running
-  until: agent_running.rc == 0
-  retries: 24
-  delay: 5
-  changed_when: false
+- name: Wait for Portainer readiness
   when: inventory_hostname == groups['oci_nodes'][0]
+  block:
+    - name: Wait for portainer-agent to have a Running task
+      ansible.builtin.shell:
+        cmd: >
+          docker service ps management_portainer-agent
+          --filter desired-state=Running
+          --format '{{ '{{' }}.CurrentState{{ '}}' }}'
+          | grep -q '^Running'
+        executable: /bin/bash
+      register: agent_running
+      until: agent_running.rc == 0
+      retries: 24
+      delay: 5
+      changed_when: false
 
-- name: Wait for Portainer API to be reachable
-  ansible.builtin.uri:
-    url: "{{ portainer_api_url }}/system/status"
-    method: GET
-    status_code: 200
-    validate_certs: false
-  register: portainer_status
-  until: portainer_status.status == 200
-  retries: "{{ (portainer_health_timeout / 5) | int }}"
-  delay: 5
-  when: inventory_hostname == groups['oci_nodes'][0]
+    - name: Wait for Portainer API to be reachable
+      ansible.builtin.uri:
+        url: "{{ portainer_api_url }}/system/status"
+        method: GET
+        status_code: 200
+        validate_certs: false
+      register: portainer_status
+      until: portainer_status.status == 200
+      retries: "{{ (portainer_health_timeout | int / 5) | int }}"
+      delay: 5
+      # The status code alone is reported below; the response is not printed.
+      failed_when: false
+
+    - name: Fail when the Portainer API did not return HTTP 200
+      ansible.builtin.fail:
+        msg: "GET /system/status did not return HTTP 200 within {{ portainer_health_timeout }} s (last HTTP status {{ portainer_status.status | default('unknown') }})."
+      when: portainer_status.status | default(-1) != 200
+  rescue:
+    # Task states only: service inspect would print the --admin-password hash
+    # and service logs may contain webhook IDs.
+    - name: Collect Portainer task states
+      ansible.builtin.command: >
+        docker service ps {{ portainer_server_service }} management_portainer-agent
+        --no-trunc
+        --format "{{ '{{' }}.Name{{ '}}' }} {{ '{{' }}.CurrentState{{ '}}' }} {{ '{{' }}.Error{{ '}}' }}"
+      register: portainer_task_states
+      changed_when: false
+      failed_when: false
+
+    - name: Show Portainer task states
+      ansible.builtin.debug:
+        var: portainer_task_states.stdout_lines
+
+    - name: Fail because Portainer did not become ready
+      ansible.builtin.fail:
+        msg: >-
+          Portainer did not become ready after the management deploy (step '{{ ansible_failed_task.name }}').
+          No stack, service or volume was removed. Inspect the node over SSH.
+          To rebuild Portainer from an empty database after archiving the current one,
+          run phase 6 locally with -e portainer_force_reset=true
+          (docs/deployment-runbook.md, "Reset or Restore Portainer").
 
 # ──────────────────────────────────────────────
 # Admin user initialization
 # ──────────────────────────────────────────────
-# The admin password is set via the --admin-password CLI flag (bcrypt
-# hash) in the docker-compose.yml, so no API call is needed.
-# Portainer applies the hash on every container start, making this
-# idempotent and avoiding plaintext transmission over HTTP.
+# The admin password is set via the --admin-password CLI flag (bcrypt hash)
+# in the docker-compose.yml, so no API call is needed. Portainer applies it
+# only when it creates the admin user on an empty database; an existing
+# instance skips the flag. Changing PORTAINER_ADMIN_PASSWORD therefore means
+# changing the admin password in Portainer first.
 
 # ──────────────────────────────────────────────
 # Authenticate and create an API key for Terraform
@@ -191,8 +398,19 @@
     status_code: 200
     validate_certs: false
   register: portainer_auth
+  failed_when: false
   when: inventory_hostname == groups['oci_nodes'][0]
   no_log: true
+
+- name: Fail when Portainer authentication fails
+  ansible.builtin.fail:
+    msg: >-
+      Portainer authentication failed: POST /auth returned HTTP {{ portainer_auth.status | default('unknown') }}.
+      If PORTAINER_ADMIN_PASSWORD changed in Infisical, change the admin password
+      in Portainer first; Portainer ignores --admin-password on an existing database.
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - portainer_auth.status | default(-1) != 200
 
 - name: Set JWT token fact
   ansible.builtin.set_fact:
@@ -207,102 +425,60 @@
 # fails (FTL) before the agent is reachable. On subsequent boots init
 # is skipped, so the endpoint is never persisted. We create it via API
 # with a fresh JWT on each retry to tolerate any intermediate restarts.
-
-- name: Debug - diagnose endpoint creation (single attempt, visible output)
-  ansible.builtin.shell:
-    cmd: |
-      set -euo pipefail
-
-      echo "=== Step 1: Authenticate ==="
-      JWT=$(python3 -c "
-      import json, os, urllib.request
-      api, u, p = os.environ['P_API'], os.environ['P_USER'], os.environ['P_PASS']
-      r = urllib.request.urlopen(urllib.request.Request(
-          f'{api}/auth', data=json.dumps({'Username': u, 'Password': p}).encode(),
-          headers={'Content-Type': 'application/json'}, method='POST'))
-      print(json.loads(r.read())['jwt'])
-      " 2>&1) || { echo "Auth FAILED: $JWT"; exit 1; }
-      echo "Auth OK (JWT length=$(printf '%s' "$JWT" | wc -c))"
-
-      echo ""
-      echo "=== Step 2: List endpoints ==="
-      EP_JSON=$(curl -sf "$P_API/endpoints" -H "Authorization: Bearer $JWT") \
-        || { echo "List FAILED (curl rc=$?)"; exit 1; }
-      echo "$EP_JSON" | python3 -c "
-      import sys, json
-      eps = json.load(sys.stdin)
-      print(f'Endpoints count={len(eps)}')
-      for e in eps:
-          print(f'  id={e.get(\"Id\")} name={e.get(\"Name\")} type={e.get(\"Type\")} url={e.get(\"URL\")}')
-      "
-      EP_COUNT=$(echo "$EP_JSON" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')
-      if [ "$EP_COUNT" -gt 0 ]; then
-        echo "Endpoint already exists — nothing to create"
-        exit 0
-      fi
-
-      echo ""
-      echo "=== Step 3: Create endpoint (multipart form) ==="
-      curl -sv -X POST "$P_API/endpoints" \
-        -H "Authorization: Bearer $JWT" \
-        -F "Name=primary" \
-        -F "EndpointCreationType=2" \
-        -F "URL=tcp://tasks.portainer-agent:9001" \
-        -F "TLS=true" \
-        -F "TLSSkipVerify=true" \
-        -F "TLSSkipClientVerify=true" 2>&1 || true
-    executable: /bin/bash
-  environment:
-    P_API: "{{ portainer_api_url }}"
-    P_USER: "{{ portainer_admin_user }}"
-    P_PASS: "{{ portainer_admin_password }}"
-  register: endpoint_debug
-  failed_when: false
-  changed_when: false
-  when: inventory_hostname == groups['oci_nodes'][0]
-  no_log: true
-
-- name: Debug - print endpoint creation diagnostics
-  ansible.builtin.debug:
-    msg: "{{ endpoint_debug.stdout_lines | default([]) + endpoint_debug.stderr_lines | default([]) }}"
-  when: inventory_hostname == groups['oci_nodes'][0]
+# The task prints only STEP=<auth|list|create> HTTP=<code>, CHANGED or
+# UNCHANGED; curl runs silently with response bodies written to a temp file.
 
 - name: Ensure agent endpoint exists in Portainer
   ansible.builtin.shell:
     cmd: |
       set -euo pipefail
+      umask 077
+      body="$(mktemp)"
+      hdr="$(mktemp)"
+      trap 'rm -f "${body}" "${hdr}"' EXIT
 
       # Authenticate (fresh JWT each retry — survives server restarts)
-      JWT=$(python3 -c "
-      import json, os, urllib.request
-      api, u, p = os.environ['P_API'], os.environ['P_USER'], os.environ['P_PASS']
-      r = urllib.request.urlopen(urllib.request.Request(
-          f'{api}/auth', data=json.dumps({'Username': u, 'Password': p}).encode(),
-          headers={'Content-Type': 'application/json'}, method='POST'))
-      print(json.loads(r.read())['jwt'])
-      ")
+      code="$(python3 -c 'import json, os; print(json.dumps({"Username": os.environ["P_USER"], "Password": os.environ["P_PASS"]}))' \
+        | curl -s -o "${body}" -w '%{http_code}' -X POST "${P_API}/auth" \
+            -H 'Content-Type: application/json' --data-binary @- 2>/dev/null)" || true
+      if [[ "${code}" != "200" ]]; then
+        echo "STEP=auth HTTP=${code:-000}"
+        exit 1
+      fi
+      jwt="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["jwt"])' "${body}" 2>/dev/null)" || {
+        echo "STEP=auth HTTP=${code}"
+        exit 1
+      }
+      printf 'Authorization: Bearer %s\n' "${jwt}" > "${hdr}"
 
       # Skip creation when an endpoint already exists
-      EP_COUNT=$(curl -sf "$P_API/endpoints" \
-        -H "Authorization: Bearer $JWT" \
-        | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')
-
-      if [ "$EP_COUNT" -gt 0 ]; then
+      code="$(curl -s -o "${body}" -w '%{http_code}' -H @"${hdr}" "${P_API}/endpoints" 2>/dev/null)" || true
+      if [[ "${code}" != "200" ]]; then
+        echo "STEP=list HTTP=${code:-000}"
+        exit 1
+      fi
+      ep_count="$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "${body}" 2>/dev/null)" || {
+        echo "STEP=list HTTP=${code}"
+        exit 1
+      }
+      if [[ "${ep_count}" -gt 0 ]]; then
         echo 'UNCHANGED'
         exit 0
       fi
 
       # Create agent endpoint (multipart form — required by Portainer API)
-      curl -sf -X POST "$P_API/endpoints" \
-        -H "Authorization: Bearer $JWT" \
+      code="$(curl -s -o "${body}" -w '%{http_code}' -X POST "${P_API}/endpoints" \
+        -H @"${hdr}" \
         -F "Name=primary" \
         -F "EndpointCreationType=2" \
         -F "URL=tcp://tasks.portainer-agent:9001" \
         -F "TLS=true" \
         -F "TLSSkipVerify=true" \
-        -F "TLSSkipClientVerify=true" > /dev/null
-
-      echo 'CHANGED'
+        -F "TLSSkipClientVerify=true" 2>/dev/null)" || true
+      case "${code}" in
+        200|201) echo 'CHANGED' ;;
+        *) echo "STEP=create HTTP=${code:-000}"; exit 1 ;;
+      esac
     executable: /bin/bash
   environment:
     P_API: "{{ portainer_api_url }}"
@@ -312,9 +488,19 @@
   until: endpoint_ensure.rc == 0
   retries: 12
   delay: 5
-  changed_when: "'CHANGED' in endpoint_ensure.stdout"
+  failed_when: false
+  changed_when: "'CHANGED' in endpoint_ensure.stdout_lines"
   when: inventory_hostname == groups['oci_nodes'][0]
   no_log: true
+
+- name: Fail when the agent endpoint cannot be ensured
+  ansible.builtin.fail:
+    msg: >-
+      Portainer agent endpoint could not be ensured after all retries:
+      {{ endpoint_ensure.stdout_lines | default([]) | select('match', '^STEP=(auth|list|create) HTTP=[0-9]{3}$') | first | default('STEP=unknown HTTP=000') }}
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - endpoint_ensure.rc | default(1) != 0
 
 - name: Check for existing Terraform API key
   ansible.builtin.uri:
@@ -326,6 +512,7 @@
     validate_certs: false
   register: existing_tokens
   when: inventory_hostname == groups['oci_nodes'][0]
+  no_log: true
 
 - name: Determine Terraform-managed token IDs
   ansible.builtin.set_fact:
@@ -343,7 +530,6 @@
     --plain
     --silent
   delegate_to: localhost
-  run_once: true
   become: false
   register: api_key_infisical_lookup
   changed_when: false
@@ -384,6 +570,7 @@
     reuse_existing_api_key: "{{ (portainer_api_key_candidate | length > 0) and (portainer_key_validation is defined) and (portainer_key_validation.status == 200) }}"
     rotate_api_key: "{{ not ((portainer_api_key_candidate | length > 0) and (portainer_key_validation is defined) and (portainer_key_validation.status == 200)) }}"
   when: inventory_hostname == groups['oci_nodes'][0]
+  no_log: true
 
 - name: Reuse existing valid API key
   ansible.builtin.set_fact:
@@ -459,24 +646,6 @@
     - rotate_api_key | default(true)
   no_log: true
 
-# Persist bootstrap-managed secrets from the controller, which already has
-# the workflow's OIDC-authenticated Infisical CLI session.
-- name: Write PORTAINER_ADMIN_PASSWORD_HASH to Infisical
-  ansible.builtin.command: >
-    infisical secrets set PORTAINER_ADMIN_PASSWORD_HASH={{ portainer_admin_password_hash }}
-    --env=prod
-    --path=/stacks/management
-    --projectId={{ infisical_project_id }}
-  delegate_to: localhost
-  run_once: true
-  become: false
-  register: infisical_hash_result
-  changed_when: infisical_hash_result.rc == 0
-  when:
-    - inventory_hostname == groups['oci_nodes'][0]
-    - infisical_project_id | length > 0
-  no_log: true
-
 - name: Set API key source fallback
   ansible.builtin.set_fact:
     portainer_api_key_source: "{{ portainer_api_key_source | default('unknown') }}"
@@ -485,6 +654,8 @@
 # ──────────────────────────────────────────────
 # Write credentials to Infisical /management
 # ──────────────────────────────────────────────
+# Persist bootstrap-managed secrets from the controller, which already has
+# the workflow's OIDC-authenticated Infisical CLI session.
 
 - name: Write PORTAINER_URL to Infisical
   ansible.builtin.command: >
@@ -493,7 +664,6 @@
     --path=/management
     --projectId={{ infisical_project_id }}
   delegate_to: localhost
-  run_once: true
   become: false
   register: infisical_url_result
   changed_when: infisical_url_result.rc == 0
@@ -509,7 +679,6 @@
     --path=/management
     --projectId={{ infisical_project_id }}
   delegate_to: localhost
-  run_once: true
   become: false
   register: infisical_api_url_result
   changed_when: infisical_api_url_result.rc == 0
@@ -527,7 +696,6 @@
     --path=/management
     --projectId={{ infisical_project_id }}
   delegate_to: localhost
-  run_once: true
   become: false
   register: infisical_key_result
   changed_when: infisical_key_result.rc == 0
@@ -550,9 +718,19 @@
     status_code: 200
     validate_certs: false
   register: final_health_check
+  failed_when: false
   when:
     - inventory_hostname == groups['oci_nodes'][0]
     - portainer_api_key is defined
+  no_log: true
+
+- name: Fail when the Portainer API key does not verify
+  ansible.builtin.fail:
+    msg: "Portainer API key verification failed: GET /system/status returned HTTP {{ final_health_check.status | default('unknown') }}."
+  when:
+    - inventory_hostname == groups['oci_nodes'][0]
+    - final_health_check is not skipped
+    - final_health_check.status | default(-1) != 200
 
 - name: Display Portainer bootstrap summary
   ansible.builtin.debug:
@@ -562,7 +740,7 @@
         API URL:     http://{{ ts_ip | default('(ts_ip unavailable)') }}:9000/api (Tailscale)
         API Key:     {{ 'written to Infisical /management' if (infisical_project_id | length > 0) else 'MANUAL — set PORTAINER_API_KEY in Infisical /management' }}
         Key Mode:    {{ portainer_api_key_source }}
-        Admin Hash:  {{ 'written to Infisical /stacks/management' if (infisical_project_id | length > 0) else 'MANUAL — set PORTAINER_ADMIN_PASSWORD_HASH in Infisical /stacks/management' }}
+        Admin Hash:  {{ 'reused (verified against PORTAINER_ADMIN_PASSWORD)' if portainer_admin_hash_mode == 'reused' else ('written to Infisical /stacks/management' if (infisical_project_id | length > 0) else 'MANUAL — set PORTAINER_ADMIN_PASSWORD_HASH in Infisical /stacks/management') }}
         Stack:       management (portainer-server + portainer-agent + homarr)
-        Health:      {{ 'OK' if (final_health_check is defined and final_health_check.status == 200) else 'SKIPPED' }}
+        Health:      {{ 'OK' if (final_health_check is not skipped and final_health_check.status | default(-1) == 200) else 'SKIPPED' }}
   when: inventory_hostname == groups['oci_nodes'][0]

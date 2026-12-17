@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 
+# Operator-run break-glass tool for public SSH to the OCI workers; the
+# orchestrator never invokes it (automated SSH goes over Tailscale only).
+# See "SSH break-glass" in docs/network-architecture.md.
+# Usage (dry run first):
+#   SHADOW_MODE=true BREAK_GLASS_POLICY_JSON='{"oci_ssh":{"enabled":true,"source_ranges":["<operator IPv4>/32"]}}' \
+#     bash .github/scripts/stages/network_policy_sync.sh
+# Writing the TFC variable opens nothing by itself: queue and confirm an infra
+# run afterwards. Close the window with network_policy_revoke_ssh.sh.
+
 set -euo pipefail
 
 source .github/scripts/lib/workflow_common.sh

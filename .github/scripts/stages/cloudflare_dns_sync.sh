@@ -53,7 +53,7 @@ normalize_host_token() {
     fi
 
     if [[ "${host}" == *."${BASE_DOMAIN}" ]]; then
-        host="${host%.${BASE_DOMAIN}}"
+        host="${host%."${BASE_DOMAIN}"}"
     fi
 
     if [[ -z "${host}" || "${host}" == *.* ]]; then

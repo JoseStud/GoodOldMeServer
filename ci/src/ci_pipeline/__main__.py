@@ -6,7 +6,9 @@ enabled stages in topological order.
 
 Ansible stages (bootstrap, host-sync, config-sync) run as host
 subprocesses — the Tailscale action gives the runner direct SSH
-access to swarm nodes without SOCKS5 proxy indirection.
+access to swarm nodes without SOCKS5 proxy indirection. Tailscale is
+the only SSH transport, so no stage writes the Terraform Cloud
+network_access_policy variable (that is an operator break-glass tool).
 
 Usage:
     dagger run python -m ci_pipeline
@@ -50,7 +52,6 @@ async def run_pipeline() -> None:
     reason = os.environ.get("REASON", "")
 
     needs_inventory = run_ansible_bootstrap or run_host_sync or run_config_sync
-    manage_network_policy = run_infra_apply or run_ansible_bootstrap
 
     print(f"pipeline: reason={reason} stacks_sha={stacks_sha[:12]}...")
 
@@ -104,42 +105,25 @@ async def run_pipeline() -> None:
 
         await asyncio.gather(*preflight_tasks)
 
-        # ── Layer 2: Network policy sync + Cloudflare DNS sync ────
+        # ── Layer 2: Cloudflare DNS sync ──────────────────────────
         # Depends on: stacks-sha-trust + secret-validation (both done)
-        # DNS sync runs parallel to network policy sync; Cloudflare API is
-        # public internet so proxy=None is passed explicitly.
+        # Cloudflare API is public internet so proxy=None is passed explicitly.
 
+        await dns.cloudflare_dns_sync(
+            client,
+            source_dir=source_dir,
+            proxy=None,
+        )
+
+        # Public SSH stays closed: portainer-api-preflight always gets the
+        # disabled policy (break-glass policy changes are operator-only).
         network_access_policy_json = (
             '{"oci_ssh":{"enabled":false,"source_ranges":[]}}'
         )
-        if manage_network_policy:
-            (policy_json, _), _ = await asyncio.gather(
-                preflight.network_policy_sync(
-                    client,
-                    source_dir=source_dir,
-                    proxy=proxy,
-                ),
-                dns.cloudflare_dns_sync(
-                    client,
-                    source_dir=source_dir,
-                    proxy=None,
-                ),
-            )
-            network_access_policy_json = policy_json
-        else:
-            await dns.cloudflare_dns_sync(
-                client,
-                source_dir=source_dir,
-                proxy=None,
-            )
-            print(
-                "network-policy-sync: skipped "
-                "(tailscale-first run, no infra/bootstrap SSH policy mutation)"
-            )
 
         # ── Layer 3: Ansible (host subprocess) ────────────────────
         # Runs directly on the GHA runner via Tailscale, not in Dagger.
-        # Depends on: inventory-handover, network-policy-sync
+        # Depends on: inventory-handover
 
         if run_ansible_bootstrap or run_host_sync:
             if inventory_file:
@@ -157,7 +141,7 @@ async def run_pipeline() -> None:
         # ── Layer 4: Portainer ────────────────────────────────────
         # post-bootstrap-secret-check, then parallel:
         #   portainer-api-preflight + config-sync (subprocess)
-        # then: portainer-apply-debug, portainer-apply,
+        # then: stacks-deploy-ref, portainer-apply-debug, portainer-apply,
         # then health-gated-redeploy
 
         if run_portainer_apply:
@@ -187,6 +171,17 @@ async def run_pipeline() -> None:
                 proxy=proxy,
             )
 
+        # stacks-deploy-ref: move refs/heads/deploy (what every Portainer
+        # stack deploys from) to the trusted STACKS_SHA before Portainer
+        # reads compose. Hosts are already on that SHA (runtime/config sync).
+        if run_portainer_apply or run_health_redeploy:
+            await portainer.stacks_deploy_ref(
+                client,
+                source_dir=source_dir,
+                stacks_sha=stacks_sha,
+                proxy=proxy,
+            )
+
         if run_portainer_apply:
             await portainer.portainer_apply_debug(
                 client,
@@ -210,15 +205,6 @@ async def run_pipeline() -> None:
                 stacks_sha=stacks_sha,
                 proxy=proxy,
             )
-
-        if manage_network_policy:
-            await preflight.network_policy_revoke_ssh(
-                client,
-                source_dir=source_dir,
-                proxy=proxy,
-            )
-        else:
-            print("network-policy-revoke-ssh: skipped (no SSH policy sync was applied)")
 
     print("pipeline: complete")
 

@@ -24,8 +24,8 @@ flowchart LR
 
 | Path | Consumer | Secrets |
 |------|----------|---------|
-| `/infrastructure` | Terraform, Ansible, Scripts | `BASE_DOMAIN`, `CLOUDFLARE_API_TOKEN`, `TAILSCALE_AUTH_KEY`, `TZ`, `ZONE_ID` |
-| `/management` | Terraform (Portainer provider), Operators | `PORTAINER_URL`, `PORTAINER_API_URL`, `PORTAINER_API_KEY`, `PORTAINER_LICENSE_KEY` |
+| `/infrastructure` | Terraform, Ansible, Scripts | `BASE_DOMAIN`, `CLOUDFLARE_API_TOKEN`, `TAILSCALE_AUTH_KEY` (Ansible only), `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` (Terraform infra root), `TZ`, `ZONE_ID` |
+| `/management` | Terraform (Portainer provider), Operators, Dagger pipeline stacks-deploy-ref | `PORTAINER_URL`, `PORTAINER_API_URL`, `PORTAINER_API_KEY`, `PORTAINER_LICENSE_KEY`, `STACKS_DEPLOY_APP_ID`, `STACKS_DEPLOY_APP_PRIVATE_KEY` |
 | `/deployments` | Terraform (auto-written), Dagger pipeline health-gated-redeploy, on-node webhook helper | `PORTAINER_WEBHOOK_URLS`, `WEBHOOK_URL_*` |
 | `/security` | Terraform (cloud-init), GitHub Actions (SSH) | `SSH_CA_PUBLIC_KEY`, `SSH_CA_PRIVATE_KEY`, `SSH_HOST_CA_PUBKEY` |
 | `/stacks/gateway` | Traefik | `ACME_EMAIL`, `DOCKER_SOCKET_PROXY_URL` |
@@ -50,10 +50,10 @@ Use this as the source of truth for whether a value is operator-managed or autom
 
 | Variable / Path | Owner | Mutability |
 |-----------------|-------|------------|
-| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Platform | Auto-generated/re-written by Ansible `portainer_bootstrap` on bootstrap runs. Do not set manually. |
+| `/stacks/management/PORTAINER_ADMIN_PASSWORD_HASH` | Platform | Generated once by Ansible `portainer_bootstrap` and rewritten only when missing or mismatched with `PORTAINER_ADMIN_PASSWORD`. Do not set manually. |
 | `/management/PORTAINER_URL`, `/management/PORTAINER_API_URL`, `/management/PORTAINER_API_KEY` | Platform | Auto-written by Ansible `portainer_bootstrap` after bootstrap (API key may be rotated). Do not set manually. |
 | `/deployments/PORTAINER_WEBHOOK_URLS` + `/deployments/WEBHOOK_URL_*` | Platform | Auto-written by Terraform `portainer` module on Portainer workspace apply. Do not edit manually. |
-| `TF_VAR_network_access_policy` (Terraform Cloud env var) | Security | Auto-created/updated by the `orchestrator.yml` `dagger-pipeline` preflight phase (`ci_pipeline/phases/preflight.py` / `network-policy-sync`). Do not set manually outside policy sync flow. |
+| `TF_VAR_network_access_policy` (Terraform Cloud env var) | Security | Operator-managed break-glass. No pipeline stage writes it. Keep it at `{"oci_ssh":{"enabled":false,"source_ranges":[]}}`; enable it only for an operator `/32` during an SSH break-glass window (`network_policy_sync.sh` with `BREAK_GLASS_POLICY_JSON`, or the TFC UI), then revoke it. See [SSH break-glass](network-architecture.md#ssh-break-glass). |
 | ~~`/stacks/management/PORTAINER_AUTOMATION_ALLOWED_CIDRS`~~ | ~~Security~~ | Removed — portainer-api Traefik route deleted; CI uses Tailscale IP directly, no IP allowlist. |
 
 > For first-run setup and required GitHub/TFC inputs, see [Infrastructure Orchestrator Cutover Checklist](meta-pipeline-cutover-checklist.md).
@@ -62,17 +62,19 @@ Use this as the source of truth for whether a value is operator-managed or autom
 
 | Path | Variables | Requirement | Owner | Notes |
 |------|-----------|-------------|-------|-------|
-| `/infrastructure` | `BASE_DOMAIN`, `TZ`, `CLOUDFLARE_API_TOKEN`, `ZONE_ID`, `TAILSCALE_AUTH_KEY` | Required | Operator | Baseline globals for stack rendering, DNS, and provisioning |
+| `/infrastructure` | `BASE_DOMAIN`, `TZ`, `CLOUDFLARE_API_TOKEN`, `ZONE_ID`, `TAILSCALE_AUTH_KEY` | Required | Operator | Baseline globals for stack rendering, DNS, and provisioning. `TAILSCALE_AUTH_KEY` is read only by Ansible (Phase 3 re-enrollment) and by `secret_validation.sh` for bootstrap runs; Terraform no longer reads it |
+| `/infrastructure` | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Required | Security | Tailscale OAuth client for the `terraform/infra` tailscale provider, which mints the per-instance single-use `tag:server` enrollment keys. A missing key fails the infra plan |
 | `/cloud-provider/oci` | `OCI_COMPARTMENT_OCID`, `OCI_IMAGE_OCID` | Required | Platform | Required for infra workspace apply |
 | `/cloud-provider/gcp` | `GCP_PROJECT_ID` | Required | Platform | Required for infra workspace apply |
 | `/security` | `SSH_CA_PUBLIC_KEY`, `SSH_CA_PRIVATE_KEY` (and host CA key if used) | Required | Security | `SSH_CA_PUBLIC_KEY` for cloud-init trust bootstrap; `SSH_CA_PRIVATE_KEY` for CI ephemeral cert signing |
-| `/stacks/management` | `HOMARR_SECRET_KEY`, `PORTAINER_ADMIN_PASSWORD` | Required | Operator | Needed before Phase 6 Portainer bootstrap |
+| `/stacks/management` | `HOMARR_SECRET_KEY`, `HOMARR_DB_PASS`, `PORTAINER_ADMIN_PASSWORD` | Required | Operator | Needed before Phase 6 Portainer bootstrap (validated by the orchestrator preflight; Phase 6 fails fast when any is empty) |
 | `/stacks/gateway` | `ACME_EMAIL`, `DOCKER_SOCKET_PROXY_URL` | Required | Operator | Required for gateway stack certificate/Docker provider wiring |
 | `/stacks/identity` | `AUTHELIA_JWT_SECRET`, `AUTHELIA_SESSION_SECRET`, `POSTGRES_PASSWORD`, `AUTHELIA_USERS_DATABASE_YAML`, SMTP+OIDC secrets | Required | Security | Required for first auth deploy, initial login, and SSO readiness |
 | `/stacks/network` | `VW_DB_PASS`, `VW_ADMIN_TOKEN`, `PIHOLE_PASSWORD` | Required | Operator | Required for network stack stateful services |
 | `/stacks/observability` | `GF_OIDC_CLIENT_ID`, `GF_OIDC_CLIENT_SECRET`, `GF_DB_PASS`, `ALERTMANAGER_WEBHOOK_URL` | Required | Operator | Required for observability deploy and alert routing |
 | `/stacks/ai-interface` | `ARCH_PC_IP` | Required | Operator | Required for Open WebUI upstream reachability |
 | `/stacks/uptime` | `UPTIME_KUMA_DB_PASS` | Required | Operator | Required for uptime stack MariaDB backend |
+| `/management` | `STACKS_DEPLOY_APP_ID`, `STACKS_DEPLOY_APP_PRIVATE_KEY` | Required | Security | GitHub App that moves `refs/heads/deploy` in the stacks repo; every orchestrator run with Portainer apply or health redeploy fails at stacks-deploy-ref without it |
 | GitHub `vars.*`/`secrets.*` bootstrap set | `INFISICAL_MACHINE_IDENTITY_ID`, `INFISICAL_PROJECT_ID`, `TFC_*`, `TFC_TOKEN`, `INFISICAL_TOKEN` | Required | Platform | Required for pipeline execution; `INFISICAL_TOKEN` is needed anywhere `terraform/portainer-root` runs, including the orchestrator `portainer-apply` stage. `CLOUD_STATIC_RUNNER_LABEL` removed — no workflow uses a cloud static runner. |
 
 ### Steady-State / Optional
@@ -94,7 +96,9 @@ Use this as the source of truth for whether a value is operator-managed or autom
 | `TZ` | IANA timezone (e.g. `America/New_York`, `Etc/UTC`) | All stacks, Pi-hole |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare dashboard → My Profile → API Tokens → Create Token → Zone:DNS:Edit | Traefik (ACME DNS challenge), `cloudflare-dns.sh` |
 | `ZONE_ID` | Cloudflare dashboard → select domain → Overview sidebar → Zone ID | `cloudflare-dns.sh` (also present in gateway `.env.tmpl` but not used by the compose) |
-| `TAILSCALE_AUTH_KEY` | Tailscale admin → Settings → Keys → Generate auth key | Ansible provisioning (`tailscale up --authkey=...`) |
+| `TAILSCALE_AUTH_KEY` | Tailscale admin → Settings → Keys → Generate auth key (single-use, tagged `tag:server`; do not store a reusable key) | Ansible Phase 3 only, to re-enroll a node whose backend is not `Running` (`tailscale up --authkey=...`); still required by `secret_validation.sh` for `RUN_ANSIBLE` until a companion change retires it. Terraform no longer reads it |
+| `TAILSCALE_OAUTH_CLIENT_ID` | Tailscale admin → Settings → Trust credentials (OAuth clients) → Generate: only the `auth_keys` write scope, tag `tag:server` (the tailnet policy's `tagOwners` must let the client assign it) | `terraform/infra` tailscale provider (`tailscale_tailnet_key` per instance). Separate from the GitHub `TS_OAUTH_CLIENT_ID` used for the CI runner's `tag:ci` |
+| `TAILSCALE_OAUTH_CLIENT_SECRET` | Shown once when the OAuth client above is generated | `terraform/infra` tailscale provider. It can mint `tag:server` keys, so rotate it in Infisical if exposed; it never lands on a VM |
 
 ### `/management` — Portainer
 
@@ -104,8 +108,12 @@ Use this as the source of truth for whether a value is operator-managed or autom
 | `PORTAINER_API_URL` | Auto-written by Ansible `portainer_bootstrap` role (or manually set) | Terraform Portainer provider `endpoint` — Tailscale IP (`http://<ts_ip>:9000/api`); accessed via Dagger pipeline SOCKS5 proxy over the WireGuard mesh |
 | `PORTAINER_API_KEY` | Auto-written by Ansible `portainer_bootstrap` role (or manually via Portainer → Access Tokens) | Automation/API use outside Terraform; validated and repaired during bootstrap/post-bootstrap checks |
 | `PORTAINER_LICENSE_KEY` | Portainer BE license key (optional — leave empty to skip automatic license installation). Obtain from [Portainer pricing](https://www.portainer.io/pricing) or your account portal | Terraform `portainer_licenses` resource |
+| `STACKS_DEPLOY_APP_ID` | GitHub → Settings → Developer settings → GitHub Apps → the stacks deploy App → App ID. Create the App with repository permission `Contents: Read and write` (plus the default `Metadata: Read`), no webhook, installed only on `JoseStud/stacks` | `.github/scripts/stacks/advance_stacks_deploy_ref.sh` (stacks-deploy-ref stage) signs the App JWT with this issuer |
+| `STACKS_DEPLOY_APP_PRIVATE_KEY` | Same App → Private keys → Generate a private key; store the full PEM (multi-line) | stacks-deploy-ref mints a 1-hour installation token narrowed to `stacks` with `contents: write` and moves `refs/heads/deploy` to the trusted `STACKS_SHA` |
 
-> **Note:** These credentials are written automatically by the Ansible `portainer_bootstrap` role during Phase 6 provisioning. Terraform reads `PORTAINER_API_URL` from `/management` and `PORTAINER_ADMIN_PASSWORD` from `/stacks/management`, then lets the Portainer provider mint and use a JWT internally. The resulting webhook URLs are written automatically to `/deployments` by Terraform.
+> **Note:** The `PORTAINER_*` credentials are written automatically by the Ansible `portainer_bootstrap` role during Phase 6 provisioning. Terraform reads `PORTAINER_API_URL` from `/management` and `PORTAINER_ADMIN_PASSWORD` from `/stacks/management`, then lets the Portainer provider mint and use a JWT internally. The resulting webhook URLs are written automatically to `/deployments` by Terraform.
+
+> **Stacks deploy App:** `STACKS_DEPLOY_APP_ID` and `STACKS_DEPLOY_APP_PRIVATE_KEY` are operator-managed. They live in `/management` because the CI identity already reads that folder and the node-side Infisical Agent identity never does; never put them in `/deployments`, which the agent reads. A JoseStud/stacks ruleset on `refs/heads/deploy` should list this App as its only bypass actor, and the `main` ruleset must not list it. The stage prints only SHAs, HTTP statuses and GitHub's error `message`, never the key, JWT or token.
 
 ### `/deployments` — Webhook URLs *(Terraform-managed)*
 
@@ -153,8 +161,8 @@ The management stack (Portainer + Homarr) is deployed by Ansible, not Terraform,
 |----------|-----------|--------|
 | `HOMARR_SECRET_KEY` | Generate: `openssl rand -hex 32` | Homarr `SECRET_ENCRYPTION_KEY` |
 | `HOMARR_DB_PASS` | Generate: `openssl rand -base64 32` | Homarr PostgreSQL backend (`DATABASE_PASSWORD`) |
-| `PORTAINER_ADMIN_PASSWORD` | Choose a strong password or generate: `openssl rand -base64 24` | Ansible `portainer_bootstrap` role — hashed to bcrypt at deploy time and passed to Portainer via `--admin-password`; plaintext used for bootstrap/post-bootstrap Portainer auth and by the Terraform Portainer provider as `api_password` |
-| `PORTAINER_ADMIN_PASSWORD_HASH` | **Auto-generated and rewritten by Ansible on every bootstrap run** (`password_hash('bcrypt')`) and written to Infisical `/stacks/management` for Infisical Agent renders — do not set manually | Portainer `--admin-password` CLI flag (set in `docker-compose.yml`) |
+| `PORTAINER_ADMIN_PASSWORD` | Choose a strong password or generate: `openssl rand -base64 24` | Ansible `portainer_bootstrap` role — its bcrypt hash is passed to Portainer via `--admin-password`, which Portainer applies only when it creates the admin on an empty database; plaintext used for bootstrap/post-bootstrap Portainer auth and by the Terraform Portainer provider as `api_password`. To change it, change the admin password in Portainer first, then in Infisical |
+| `PORTAINER_ADMIN_PASSWORD_HASH` | **Generated once by Ansible and rewritten only when missing or mismatched with `PORTAINER_ADMIN_PASSWORD`** (`password_hash('bcrypt')`; a stored hash that verifies is reused) and written to Infisical `/stacks/management` for Infisical Agent renders — do not set manually | Portainer `--admin-password` CLI flag (set in `docker-compose.yml`) |
 | ~~`PORTAINER_AUTOMATION_ALLOWED_CIDRS`~~ | Removed — portainer-api Traefik route deleted; CI uses Tailscale IP. | N/A |
 
 ### `/stacks/network` — Vaultwarden + Pi-hole
@@ -239,7 +247,7 @@ The `dagger-pipeline` job injects both `INFISICAL_MACHINE_IDENTITY_ID` and `INFI
 | Variable | How to Get | Used By |
 |----------|-----------|---------|
 | `INFISICAL_TOKEN` (infra repo) | Infisical service token with project read/write scope for automation paths | Required by any local/runner-side `terraform/portainer-root` apply, including the `orchestrator.yml` `dagger-pipeline` portainer-apply stage (`ci_pipeline/phases/portainer.py`) |
-| `STACKS_REPO_READ_TOKEN` (infra repo) | Fine-grained GitHub token on the stacks repo with `contents:read`, `checks:read`, and `statuses:read` | Trusted stacks SHA verification in `.github/scripts/stacks/verify_trusted_stacks_sha.sh` before preflight/network-policy/runtime-sync/Portainer stages consume `meta.stacks_sha` |
+| `STACKS_REPO_READ_TOKEN` (infra repo) | Fine-grained GitHub token on the stacks repo with `contents:read`, `checks:read`, and `statuses:read` | Trusted stacks SHA verification in `.github/scripts/stacks/verify_trusted_stacks_sha.sh` before preflight/runtime-sync/Portainer stages consume `meta.stacks_sha` |
 | `INFISICAL_AGENT_CLIENT_ID` (infra repo) | Universal Auth client id for the host-side Infisical Agent | Ansible `phase7_runtime_sync` and local Portainer webhook helper |
 | `INFISICAL_AGENT_CLIENT_SECRET` (infra repo) | Universal Auth client secret for the host-side Infisical Agent | Ansible `phase7_runtime_sync` and local Portainer webhook helper |
 | `TFC_TOKEN` (infra repo) | Terraform Cloud Team/API token with workspace run access | Orchestrator CI stages (Dagger pipeline phases + GHA jobs) for Terraform Cloud run/apply + state output inventory handover |
@@ -289,12 +297,13 @@ Creates (through `terraform/portainer` module):
 The default Git source for Portainer stacks is:
 
 ```hcl
-repository_url = "https://github.com/JoseStud/stacks.git"
+repository_url       = "https://github.com/JoseStud/stacks.git"
+repository_reference = "refs/heads/deploy"
 ```
 
 ## Terraform → Portainer Integration
 
-The `portainer` module reads stack definitions from `stacks/stacks.yaml` (fetched via `stacks_manifest_url`). When `stacks_sha` is set, the module derives an immutable raw GitHub URL for `stacks.yaml`, while Portainer itself continues to track `repository_reference` (default `refs/heads/main`). Compose file paths remain **relative to the stacks repo root** (not `stacks/...` prefixed paths in this infra repo).
+The `portainer` module reads stack definitions from the local file `stacks/stacks.yaml` (the `stacks` submodule checkout; `stacks_manifest_path` overrides the path). It never fetches the manifest over HTTP, and `portainer-apply` checks the submodule out at the trusted `STACKS_SHA` before planning. Portainer stacks track `repository_reference`, default `refs/heads/deploy`, which the orchestrator's `stacks-deploy-ref` stage keeps at that same trusted SHA. The plan fails (it does not destroy stacks) when the manifest is not `version: 1`, has no `portainer_managed` stack, has a blank `compose_path`, or has a managed stack without an env map. Compose file paths remain **relative to the stacks repo root** (not `stacks/...` prefixed paths in this infra repo).
 
 > **Boundary:** Ansible deploys the management stack (Portainer + Homarr) and writes `/management` credentials first. The `goodoldme-portainer` workspace depends on those credentials.
 
@@ -320,7 +329,7 @@ The management stack is **not** in this list.
 
 ## Private Webhook Automation
 
-Stacks validation runs in the stacks repo via `stacks/.github/workflows/stacks-ci.yml` (compose + manifest validation). Deployments are triggered by updating the stacks submodule pointer in the infra repo and pushing to `main`, which runs the orchestrator's full pipeline: preflight (stacks-sha-trust, secret-validation, network-policy-sync) → inventory-handover → ansible host subprocess (`phase7_runtime_sync`) → portainer phase (`sync-configs` config-sync, manifest-selected Portainer apply, health-gated webhook redeploy).
+Stacks validation runs in the stacks repo via `stacks/.github/workflows/stacks-ci.yml` (compose + manifest validation). Deployments are triggered by updating the stacks submodule pointer in the infra repo and pushing to `main`, which runs the orchestrator's full pipeline: preflight (stacks-sha-trust, secret-validation) with inventory-handover → Cloudflare DNS sync → ansible host subprocess (`phase7_runtime_sync`) → portainer phase (`sync-configs` config-sync, stacks-deploy-ref moving `refs/heads/deploy` to the trusted SHA, Portainer apply from the pinned `stacks.yaml`, health-gated webhook redeploy).
 
 ### Workflow timeout variables
 
@@ -350,7 +359,7 @@ Generate the Universal Auth credentials in Infisical under **Access Control → 
 Run the managed convergence path with:
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 Verify the managed runtime state with:

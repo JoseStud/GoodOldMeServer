@@ -1,10 +1,16 @@
 ---
-# Portainer base domain (e.g., example.com → portainer.example.com)
-portainer_base_domain: "{{ lookup('env', 'BASE_DOMAIN') | default('localhost', true) }}"
+# Portainer base domain (e.g., example.com → portainer.example.com).
+# No fallback: the role fails before touching the host when BASE_DOMAIN is empty.
+portainer_base_domain: "{{ lookup('env', 'BASE_DOMAIN') }}"
 
 # Compose file path (relative to repo root, on the host)
 portainer_compose_path: /opt/stacks/management/docker-compose.yml
 portainer_compose_source_path: "{{ playbook_dir }}/../../stacks/management/docker-compose.yml"
+
+# Trusted runtime env template on the controller. Its KEY= lines define the
+# exact variable set passed to the management deploy, the same set the
+# Infisical agent renders into /opt/stacks/management/.env.
+portainer_env_template_source_path: "{{ playbook_dir }}/../../stacks/management/.env.tmpl"
 
 # Portainer env file path
 portainer_env_path: /opt/stacks/management/.env
@@ -22,11 +28,13 @@ portainer_admin_user: admin
 # Initial admin password — MUST be overridden
 # Set via: --extra-vars, environment variable, or Infisical
 # The plaintext value is used only for JWT authentication (API key creation).
-# A bcrypt hash is generated at deploy time and passed to the Portainer
-# container via --admin-password so the password never travels over HTTP.
+# Portainer receives a bcrypt hash via --admin-password, so the password never
+# travels over HTTP. The hash stored in Infisical (PORTAINER_ADMIN_PASSWORD_HASH)
+# is reused when it verifies against this password; a new one is generated only
+# when it is missing or does not match.
 portainer_admin_password: "{{ lookup('env', 'PORTAINER_ADMIN_PASSWORD') }}"
 
-# Bcrypt cost factor for hashing the admin password (10–14 recommended)
+# Bcrypt cost factor for newly generated admin password hashes (10–14 recommended)
 portainer_bcrypt_rounds: 12
 
 # API token description used for Terraform-managed Portainer credentials
@@ -37,3 +45,14 @@ portainer_api_token_description: terraform-managed
 
 # Infisical project ID for writing the API key
 infisical_project_id: "{{ lookup('env', 'INFISICAL_PROJECT_ID') | default('', true) }}"
+
+# Explicit, operator-only Portainer reset. Local runs only:
+#   -e portainer_force_reset=true
+# Removes only the Portainer server service, archives the data volume to a
+# root-only tarball under portainer_reset_backup_dir, verifies the archive and
+# only then removes the volume before the normal deploy. The orchestrator
+# passes no extra-vars, so it can never trigger this.
+portainer_force_reset: false
+portainer_reset_backup_dir: /mnt/app_data/backups/portainer
+portainer_db_volume: management_portainer_db
+portainer_server_service: management_portainer-server

@@ -4,11 +4,11 @@ This section covers the configuration management strategy, detailing every role,
 
 ## Architecture & Integration
 
-Ansible bridges raw Terraform-provisioned infrastructure and the Docker Swarm workloads. Local runs use a dynamic inventory plugin to auto-discover nodes from Terraform state, while CI renders a deterministic `inventory-ci.yml` artifact from Terraform Cloud outputs (`oci_public_ips`, `gcp_witness_tailscale_hostname`) before executing Ansible.
+Ansible bridges raw Terraform-provisioned infrastructure and the Docker Swarm workloads. Local runs use a dynamic inventory plugin to auto-discover nodes from Terraform state, while CI renders a deterministic `inventory-ci.yml` artifact from Terraform Cloud outputs (`oci_public_ips`, `gcp_witness_tailscale_hostname`) before executing Ansible. Every SSH session goes over Tailscale: public TCP 22 is closed on all nodes, and in CI `ansible_run.sh` replaces every `ansible_host` (the public IPv4 placeholders included) with the node's Tailscale IPv4 on every run, with no public-IPv4 fallback.
 
 The provisioning playbook is intentionally split into three plays:
 
-1. `Bootstrap OCI infrastructure` runs against `oci_nodes` first, using public IPv4 SSH reachability.
+1. `Bootstrap OCI infrastructure` runs against `oci_nodes` first, over Tailscale SSH (each worker joins the tailnet in its first-boot cloud-init).
 2. `Bootstrap GCP witness over Tailscale` runs against `gcp_witness` only after the witness becomes reachable through Tailscale MagicDNS.
 3. `Provision clustered services` runs against `all` once every node is reachable and phases 1-3 are complete.
 
@@ -56,8 +56,8 @@ sequenceDiagram
 
     Note over PB,GCP: Phase 6 — Portainer Bootstrap
     PB->>OCI1: portainer_bootstrap role (deploy management stack)
-    PB->>OCI1: Wait for Portainer API health
-    PB->>OCI1: Init admin user + create API key
+    PB->>OCI1: Wait for Portainer API health (fail, never wipe)
+    PB->>OCI1: Ensure agent endpoint + repair/rotate API key
     PB->>OCI1: Write PORTAINER_URL + PORTAINER_API_URL + API_KEY to Infisical /management
 
     Note over PB,GCP: Phase 7 — Runtime Sync
@@ -85,7 +85,7 @@ project_path: ../../terraform/infra
 | `oci_nodes` | `'oci' in provider` | 2× OCI A1.Flex workers | `ubuntu` |
 | `gcp_witness` | `'google' in provider` | 1× GCP e2-micro witness | `debian` |
 
-**Host resolution:** OCI nodes use `public_ip` (IPv4); the GCP witness falls back to `witness_tailscale_hostname` (Tailscale MagicDNS) when `public_ip` is unavailable.
+**Host resolution:** Every node is addressed by its Tailscale machine name (MagicDNS): OCI nodes by their instance `display_name` (`app-worker-N`), the GCP witness by `witness_tailscale_hostname` (`swarm-witness`). Public IPv4 is never an SSH target, so run local playbooks from a machine on the tailnet.
 
 Because SSH ingress is disabled on the witness by default, the playbook does not include it in the initial OCI connectivity wait. The witness is waited on separately over Tailscale in its dedicated bootstrap play.
 
@@ -118,18 +118,47 @@ This ordering matches the infrastructure design: the GCP witness self-registers 
 
 Examples below assume you run commands from the repository root.
 
+`provision.yml` imports its roles statically (`ansible.builtin.import_role`), so Ansible resolves every role while it parses the playbook, before any host is contacted. Roles resolve from `ansible/roles`: repo-root commands set `ANSIBLE_ROLES_PATH=ansible/roles`, as the CI runner (`.github/scripts/stages/ansible_run.sh`) does, and runs from inside `ansible/` pick up `roles_path = roles` from `ansible/ansible.cfg`. Without either, the playbook fails with `the role '<name>' was not found`.
+
 ## Tags Matrix
 
-| Phase | Tags | Includes | Example `--tags` | Example `--skip-tags` |
+Each phase is a role import that carries its phase tag, and every imported task and handler inherits that tag. A tag filter therefore runs exactly the role tasks of the matching phases, plus the handlers they notify (for example `Restart infisical agent` under `phase7_runtime_sync`) and the `always`-tagged connection tasks of each play. Tasks of the other phases do not run. Under `phase6_portainer` alone the swarm role does not run, so `ts_ip` is undefined and the `PORTAINER_API_URL` write is skipped; run `phase5_swarm,phase6_portainer` to include it.
+
+Preview what a filter selects without contacting any host by adding `--list-tasks`:
+
+```bash
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --list-tasks --tags sync-configs
+```
+
+Role tasks are listed as `<role> : <task>`. Besides the `always`-tagged connection tasks, the `sync-configs` listing shows only the seven `glusterfs : Sync ...` / `glusterfs : Seed ...` tasks.
+
+The shared service-account variables `service_user`, `service_uid`, `service_group` and `service_gid` (`media-srv`, `1500`) are defined once, in `ansible/playbooks/group_vars/all.yml` next to the playbook. They therefore load for both `inventory-ci.yml` and `ansible/inventory/terraform.yml` and under any tag filter, including `sync-configs` alone. No role's defaults redefine them.
+
+| Phase | Tags | Imports | Example `--tags` | Example `--skip-tags` |
 |------|------|----------|------------------|-----------------------|
-| Phase 1: Base system | `phase1_base` | `system_user`, `storage` (OCI only), `infisical_cli` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase1_base` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase1_base` |
-| Phase 2: Docker | `phase2_docker` | `docker` role | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase2_docker` |
-| Phase 3: Tailscale | `phase3_tailscale` | `tailscale` role (install/auth/verify) | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase3_tailscale` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase3_tailscale` |
-| Phase 4: GlusterFS | `phase4_glusterfs` | `glusterfs` role + config sync include | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase4_glusterfs` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase4_glusterfs` |
-| Phase 4b: Config sync only | `sync-configs` | `roles/glusterfs/tasks/sync-configs.yml` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags sync-configs` |
-| Phase 5: Swarm | `phase5_swarm` | `swarm` role | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase5_swarm` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase5_swarm` |
-| Phase 6: Portainer bootstrap | `phase6_portainer` | `portainer_bootstrap` role (first OCI node only) | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase6_portainer` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase6_portainer` |
-| Phase 7: Runtime sync | `phase7_runtime_sync` | `runtime_sync` role (`/opt/stacks`, agent config, helper, service) | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase7_runtime_sync` |
+| Phase 1: Base system | `phase1_base` | `system_user`, `storage` (OCI only), `infisical_cli` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase1_base` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase1_base` |
+| Phase 2: Docker | `phase2_docker` | `docker` role | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase2_docker` |
+| Phase 3: Tailscale | `phase3_tailscale` | `tailscale` role (install/auth/verify) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase3_tailscale` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase3_tailscale` |
+| Phase 4: GlusterFS | `phase4_glusterfs` | `glusterfs` role + config sync import | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase4_glusterfs` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase4_glusterfs` |
+| Phase 4b: Config sync only | `sync-configs` | `glusterfs` role with `tasks_from: sync-configs` (`roles/glusterfs/tasks/sync-configs.yml`) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags sync-configs` |
+| Phase 5: Swarm | `phase5_swarm` | `swarm` role | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase5_swarm` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase5_swarm` |
+| Phase 6: Portainer bootstrap | `phase6_portainer` | `portainer_bootstrap` role (first OCI node only) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase6_portainer` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase6_portainer` |
+| Phase 7: Runtime sync | `phase7_runtime_sync` | `runtime_sync` role (`/opt/stacks`, agent config, helper, service) | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --skip-tags phase7_runtime_sync` |
+
+### Tag scoping check
+
+Validate Ansible (`.github/workflows/validate-ansible.yml`) runs `ansible-lint -c .ansible-lint ansible`, the `--syntax-check` and a phase tag scoping check, all with `ANSIBLE_ROLES_PATH=ansible/roles` and against a generated localhost inventory (`/tmp/ansible-syntax.ini`), so no host is contacted and no secret is read. The scoping check, `.github/scripts/ansible/check_tag_scoping.py`, runs `--list-tasks --tags <tag>` for every phase tag in `ROLE_PHASE_MAP` (`ci/src/ci_pipeline/context.py`) and for `sync-configs`. It fails when:
+
+- a role mapped to a tag lists no task under it, as happens with a tagged dynamic `include_role` that has no `apply` tags;
+- a tag lists tasks of a role that is not mapped to it;
+- the `sync-configs` listing lacks `glusterfs : Sync Authelia configuration to GlusterFS` or contains a glusterfs main-role task such as `glusterfs : Install GlusterFS server`;
+- a directory under `ansible/roles/` has no `ansible/roles/<name>/` entry in `ROLE_PHASE_MAP`.
+
+A new role therefore needs a `ROLE_PHASE_MAP` entry (and the matching line in [CI Plan Contract](ci-plan-contract.md#ansible-tag-computation)). Validate Ansible also runs when only `ci/src/ci_pipeline/context.py` changes. Run the check locally against a localhost inventory such as the one the workflow writes:
+
+```bash
+python3 .github/scripts/ansible/check_tag_scoping.py --inventory /tmp/ansible-syntax.ini
+```
 
 ## Runtime & Failure Expectations by Phase
 
@@ -139,11 +168,11 @@ Expected runtimes below are guidance ranges for healthy nodes and network condit
 |------|-----------------|-------------------------|
 | Phase 1 (`phase1_base`) | 2-8 min | Block device not present (`/dev/sdb` mapping mismatch), partition/format permissions, mount failures on OCI nodes |
 | Phase 2 (`phase2_docker`) | 3-10 min | APT/GPG key fetch failures, Docker repository reachability, package lock contention |
-| Phase 3 (`phase3_tailscale`) | 1-5 min | Missing/invalid `TAILSCALE_AUTH_KEY`, outbound connectivity to Tailscale package/auth endpoints, witness first-boot Tailscale registration not yet complete, node already in inconsistent auth state |
+| Phase 3 (`phase3_tailscale`) | 1-5 min | Missing/invalid `TAILSCALE_AUTH_KEY` (only when a node must re-authenticate), outbound connectivity to Tailscale package/auth endpoints, first-boot Tailscale registration (OCI cloud-init, witness startup script) not yet complete, node already in inconsistent auth state |
 | Phase 4 (`phase4_glusterfs`) | 5-20 min | Peer probe failure over Tailscale, Gluster volume create/start errors, witness connectivity issues, mount and brick path availability |
 | Phase 4b (`sync-configs`) | <1-3 min | Missing source config files under `stacks/*/config`, GlusterFS mount/path permissions |
 | Phase 5 (`phase5_swarm`) | 2-8 min | Manager join token retrieval/use issues, Tailscale IP discovery problems, pre-existing conflicting swarm state |
-| Phase 6 (`phase6_portainer`) | 2-12 min | Portainer API health timeout, invalid bootstrap credentials/env vars, Infisical write/auth failures for `/management` and `/stacks/management` |
+| Phase 6 (`phase6_portainer`) | 2-12 min | Missing management inputs (fails before any host change), Portainer readiness timeout (fails with task states; no data removed), admin password changed in Infisical but not in Portainer, Infisical write/auth failures for `/management` and `/stacks/management` |
 | Phase 7 (`phase7_runtime_sync`) | 2-10 min | Missing Universal Auth credentials, `/opt/stacks` sync drift, Infisical package install failures, systemd restart failures |
 
 ### Phase 1: Base System Setup
@@ -177,9 +206,9 @@ Expected runtimes below are guidance ranges for healthy nodes and network condit
 
 After this phase, all 3 nodes (2 OCI + 1 GCP) can communicate over Tailscale's encrypted mesh using private IPs, regardless of cloud provider or network topology.
 
-On a healthy run, the GCP witness is usually already connected because Terraform bootstraps Tailscale in its first-boot startup script. The Ansible role still runs on the witness so it can verify that state and repair it if startup-time registration drifted or failed.
+On a healthy run, every node is already connected because Terraform enrolls it at first boot with its own single-use key (OCI cloud-init `runcmd`, witness startup script; see [OCI](terraform/oci.md#first-boot-tailscale-enrollment) and [GCP](terraform/gcp.md#enrollment-key)). The Ansible role still runs on every node so it can verify that state and repair it if registration drifted while the node stays reachable.
 
-> **Important:** The `TAILSCALE_AUTH_KEY` must be set as an environment variable before running the playbook. Generate an auth key from the Tailscale admin console.
+> **Important:** `TAILSCALE_AUTH_KEY` (Infisical `/infrastructure`) is needed only to re-enroll a node whose backend is not `Running`; the role asserts it is set in that case. Generate a single-use, `tag:server` auth key from the Tailscale admin console. A node that is fully off the tailnet cannot be reached over SSH at all; use the [SSH break-glass](network-architecture.md#ssh-break-glass) ladder.
 
 ### Phase 4: GlusterFS Distributed Storage
 
@@ -251,35 +280,50 @@ GlusterFS shared directories are owned by `media-srv:media-srv` (UID/GID 1500) w
 
 ### Phase 6: Portainer Bootstrap
 
-**Applies to:** First OCI manager node only
+**Applies to:** First OCI manager node only (`groups['oci_nodes'][0]`, where `portainer-server` is pinned to `app-worker-1`)
+
+The import's `when: inventory_hostname == groups['oci_nodes'][0]` is copied onto every role task, so the other hosts skip each task. The role's controller-side Infisical writes (`delegate_to: localhost`) do not use `run_once`, which Ansible would evaluate for the play's first active host only. They rely on that same `when`, so they run exactly once, from the primary manager, whatever the inventory order, and `PORTAINER_API_URL` reads that host's `ts_ip` fact from phase 5.
 
 | Role | What It Does |
 |------|-------------|
-| `portainer_bootstrap` | Deploys the management stack (Portainer server + agent + Homarr) via `docker stack deploy`, waits for the Portainer API to be healthy, generates a bcrypt hash of the admin password, writes `PORTAINER_ADMIN_PASSWORD_HASH` to Infisical `/stacks/management`, repairs/rotates the Portainer API key if needed, and writes `PORTAINER_URL` + `PORTAINER_API_URL` + `PORTAINER_API_KEY` to Infisical `/management` |
+| `portainer_bootstrap` | Deploys the management stack (Portainer server + agent + Homarr) via `docker stack deploy` with the exact variable set of `stacks/management/.env.tmpl`, reuses or (only when needed) regenerates `PORTAINER_ADMIN_PASSWORD_HASH`, waits for the Portainer API to be healthy, ensures the agent endpoint, repairs/rotates the Portainer API key if needed, and writes `PORTAINER_URL` + `PORTAINER_API_URL` + `PORTAINER_API_KEY` to Infisical `/management` |
 
 **Detailed flow:**
-1. Generate a bcrypt hash of `PORTAINER_ADMIN_PASSWORD` (Ansible `password_hash('bcrypt')` filter)
-2. Stage the trusted `stacks/management/docker-compose.yml` from the controller checkout onto the primary manager under `/opt/stacks/management/docker-compose.yml`
-3. Deploy the management stack using `docker stack deploy -c /opt/stacks/management/docker-compose.yml management`, passing `PORTAINER_ADMIN_PASSWORD_HASH` as an environment variable
-4. Wait for `http://localhost:9000/api/system/status` to return HTTP 200 (up to 120s)
-5. Admin user is initialized automatically by Portainer via the `--admin-password` CLI flag (bcrypt hash) — no API call needed. This is idempotent and avoids transmitting the plaintext password over HTTP
-6. Authenticate via `POST /api/auth` to get a JWT
-7. Validate any existing `PORTAINER_API_KEY` from environment (`GET /api/system/status`); if missing/invalid, rotate `terraform-managed` token(s) and mint a new raw key
-8. Write `PORTAINER_ADMIN_PASSWORD_HASH` to Infisical `/stacks/management`
-9. Write `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` to Infisical `/management` via the Infisical CLI
-10. Verify the API key works against the Portainer status endpoint
+1. **Check inputs (controller only, before any host change).** Read the variable names from the `KEY=` lines of the trusted `stacks/management/.env.tmpl` (today `BASE_DOMAIN`, `TZ`, `HOMARR_SECRET_KEY`, `PORTAINER_ADMIN_PASSWORD_HASH`, `HOMARR_DB_PASS`). Every name except the hash, plus `PORTAINER_ADMIN_PASSWORD`, must be non-empty in the controller environment. Otherwise the role fails with a message that names only the missing variables. A template without `KEY=` lines also fails.
+2. **Resolve the admin hash.** If `PORTAINER_ADMIN_PASSWORD_HASH` (injected from `/stacks/management`) is a bcrypt hash and recomputing bcrypt over `PORTAINER_ADMIN_PASSWORD` with its variant, cost and salt reproduces it, it is reused unchanged. Otherwise (missing, malformed, mismatched, or any error while recomputing) a new hash is generated with `password_hash('bcrypt', rounds=12)` and written to Infisical `/stacks/management` before the deploy.
+3. Stage the trusted `stacks/management/docker-compose.yml` from the controller checkout onto the primary manager under `/opt/stacks/management/docker-compose.yml`
+4. Only with `-e portainer_force_reset=true` (local runs only): archive and reset the Portainer database. See [Reset or Restore Portainer](deployment-runbook.md#reset-or-restore-portainer).
+5. Deploy the management stack using `docker stack deploy -c /opt/stacks/management/docker-compose.yml --with-registry-auth management`, with the variables from step 1 and the hash from step 2 as its environment, and no defaults. With unchanged inputs the service specs do not change, so re-runs restart nothing.
+6. Wait for a Running `portainer-agent` task, then for `http://localhost:9000/api/system/status` to return HTTP 200 (up to 120s). If either wait runs out, the role prints only the `portainer-server`/`portainer-agent` task names, states and errors, and fails. **It never removes the stack, the service or the `management_portainer_db` volume on its own.**
+7. Authenticate via `POST /api/auth` to get a JWT. The admin user was created by Portainer from the `--admin-password` hash when it initialized an empty database; an existing database ignores that flag.
+8. Ensure the `primary` agent endpoint exists (one idempotent task with a fresh JWT per retry)
+9. Validate any existing `PORTAINER_API_KEY` from environment (`GET /api/system/status`); if missing/invalid, rotate `terraform-managed` token(s) and mint a new raw key
+10. Write `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` to Infisical `/management` via the Infisical CLI
+11. Verify the API key works against the Portainer status endpoint, then print a summary whose `Admin Hash` line reads `reused (verified against PORTAINER_ADMIN_PASSWORD)`, `written to Infisical /stacks/management`, or `MANUAL — …` when `INFISICAL_PROJECT_ID` is empty
 
-> Ownership note: `PORTAINER_ADMIN_PASSWORD_HASH`, `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` become automation-managed after bootstrap. Terraform now authenticates to Portainer with `PORTAINER_ADMIN_PASSWORD` from `/stacks/management`, while the API key remains automation-managed for other API-based workflows. See [Infisical Workflow](infisical-workflow.md#variable-ownership--mutability).
+> Ownership note: `PORTAINER_ADMIN_PASSWORD_HASH`, `PORTAINER_URL`, `PORTAINER_API_URL`, and `PORTAINER_API_KEY` become automation-managed after bootstrap. The hash is generated once and rewritten only when missing or mismatched with `PORTAINER_ADMIN_PASSWORD`. Terraform now authenticates to Portainer with `PORTAINER_ADMIN_PASSWORD` from `/stacks/management`, while the API key remains automation-managed for other API-based workflows. See [Infisical Workflow](infisical-workflow.md#variable-ownership--mutability).
+
+> **Changing the admin password:** Portainer reads `--admin-password` only when it creates the admin user on an empty database. To rotate `PORTAINER_ADMIN_PASSWORD`, change the admin password in Portainer first, then update it in Infisical. The next Phase 6 run then finds a mismatched hash and writes a new one. If you update Infisical first, Phase 6 fails at `POST /auth`.
+
+> **Log output:** Phase 6 runs in public Actions logs. Every task that carries the admin password, the hash, a JWT, an API key or a Homarr secret runs with `no_log`. Failures show only step names, HTTP or exit codes, counts and Swarm task states, for example `STEP=create HTTP=500` from the endpoint task. Read detailed logs (`docker service logs`, `docker service ps --no-trunc`) over SSH on the primary manager and keep them private.
 
 **Why Ansible and not Terraform?** Portainer is the control plane that Terraform's Portainer provider talks to. Terraform cannot create the thing it depends on to authenticate. Ansible bootstraps Portainer as infrastructure, then Terraform manages the application stacks through it.
 
-> **Required environment variables:**
-> - `PORTAINER_ADMIN_PASSWORD` — initial admin password (hashed to bcrypt at deploy time; plaintext is used only for JWT auth to create the API key)
-> - `BASE_DOMAIN` — your domain (e.g., `example.com`)
-> - `INFISICAL_PROJECT_ID` — Infisical project ID
-> - `HOMARR_SECRET_KEY` — Homarr encryption key
+> **Required environment variables** (no defaults; the role fails before touching the host when any is empty):
+> - `BASE_DOMAIN`, `TZ` — from Infisical `/infrastructure`
+> - `HOMARR_SECRET_KEY`, `HOMARR_DB_PASS` — from Infisical `/stacks/management`
+> - `PORTAINER_ADMIN_PASSWORD` — admin password from `/stacks/management` (its bcrypt hash goes to Portainer; the plaintext is used only for JWT auth to manage the API key)
+> - `INFISICAL_PROJECT_ID` — Infisical project ID for the write-backs (without it, the hash and API key must be set manually)
 >
-> The workflow-backed bootstrap path writes Portainer secrets back to Infisical from the OIDC-authenticated controller session, so it no longer requires `INFISICAL_TOKEN` for this phase.
+> The list follows the `KEY=` lines of `stacks/management/.env.tmpl`: a variable added there becomes required here. `PORTAINER_ADMIN_PASSWORD_HASH` and `PORTAINER_API_KEY` are optional inputs (reused when valid). The workflow-backed bootstrap path writes Portainer secrets back to Infisical from the OIDC-authenticated controller session, so it no longer requires `INFISICAL_TOKEN` for this phase.
+>
+> Local runs must provide the same environment as CI. Wrap `ansible-playbook` in the same nested `infisical run` as `.github/scripts/stages/ansible_run.sh`:
+> ```bash
+> ANSIBLE_ROLES_PATH=ansible/roles \
+>   infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/infrastructure -- \
+>   infisical run --projectId="${INFISICAL_PROJECT_ID}" --env=prod --path=/stacks/management -- \
+>   ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase6_portainer
+> ```
 
 ### Phase 7: Runtime Sync
 
@@ -295,7 +339,7 @@ GlusterFS shared directories are owned by `media-srv:media-srv` (UID/GID 1500) w
 3. Mirror the verified controller checkout to `/opt/stacks` with deletion enabled while preserving rendered `.env` files
 4. Render `/etc/infisical/runtime-sync.env` with the Universal Auth client id/client secret and project metadata
 5. Render `/etc/infisical/agent.yaml` from `stacks/infisical-agent.yaml`
-6. Install `/usr/local/bin/portainer-stack-webhook`, `/usr/local/bin/auth-users-database-sync`, and `/usr/local/bin/observability-alertmanager-sync`
+6. Install `/usr/local/bin/portainer-stack-webhook`, `/usr/local/bin/auth-users-database-sync`, and `/usr/local/bin/observability-alertmanager-sync`. Like every Portainer webhook, `portainer-stack-webhook` redeploys the stack's compose file from the commit at `refs/heads/deploy` in the stacks repo, the last trusted `STACKS_SHA` an orchestrator run advanced it to, so it matches the configs mirrored to `/opt/stacks`
 7. Install and enable `infisical-agent.service`
 8. Start or restart the agent when package/config/helper changes land
 
@@ -305,27 +349,27 @@ GlusterFS shared directories are owned by `media-srv:media-srv` (UID/GID 1500) w
 
 ```
 ansible/
-├── ansible.cfg                      # SSH cert auth (ed25519), inventory path, remote_user=ubuntu
+├── ansible.cfg                      # SSH cert auth (ed25519), inventory path, remote_user=ubuntu, roles_path=roles
 ├── requirements.yml                 # Galaxy collection dependencies
 ├── inventory/
 │   └── terraform.yml                # Dynamic inventory from Terraform state
 ├── playbooks/
-│   └── provision.yml                # 7-phase provisioning playbook (with tags)
+│   ├── group_vars/all.yml           # Shared service account (service_user/uid/group/gid)
+│   └── provision.yml                # 7-phase provisioning playbook (tagged role imports)
 └── roles/
     ├── system_user/
-    │   ├── defaults/main.yml        # Parameterized user/group (service_user, service_uid)
     │   └── tasks/main.yml           # Create service user/group
     ├── storage/
     │   ├── defaults/main.yml        # Parameterized device/mount point
     │   └── tasks/main.yml           # Discover block device, partition + mount
     ├── docker/
-    │   ├── defaults/main.yml        # Parameterized user
     │   └── tasks/main.yml           # APT repo install Docker, enable service
     ├── infisical_cli/
     │   └── tasks/main.yml           # Install Infisical CLI via official APT repo
     ├── glusterfs/
-    │   ├── defaults/main.yml        # service_user / service_group (defaults: media-srv)
-    │   └── tasks/main.yml           # GlusterFS replica-3-arbiter-1 volume + shared dirs
+    │   └── tasks/
+    │       ├── main.yml             # GlusterFS replica-3-arbiter-1 volume + shared dirs
+    │       └── sync-configs.yml     # Stack config sync (imported with tasks_from)
     ├── swarm/
     │   └── tasks/main.yml           # 3-manager Swarm init + overlay network
     ├── portainer_bootstrap/
@@ -340,16 +384,18 @@ ansible/
 
 ## Running Ansible
 
+Run these from a machine on the tailnet (Tailscale SSH must allow it to reach `tag:server` as `ubuntu` and `debian`): public TCP 22 is closed, and the local inventory targets the Tailscale machine names.
+
 ```bash
-# Set the Tailscale auth key (required for Phase 3)
+# Only needed to re-enroll a node whose Tailscale backend is not Running (Phase 3)
 export TAILSCALE_AUTH_KEY="..."
 
 # Run the full provisioning playbook
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml
 
 # Run against specific groups
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --limit oci_nodes
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --limit gcp_witness
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --limit oci_nodes
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --limit gcp_witness
 ```
 
 > **Prerequisites:** Terraform infra must be applied first. Local runs read from Terraform state (`ansible/inventory/terraform.yml`), while CI uses the rendered `inventory-ci.yml` artifact. Ensure your SSH certificate is valid.

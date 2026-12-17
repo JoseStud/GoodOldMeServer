@@ -12,7 +12,7 @@ All stacks run on a 3-manager Docker Swarm cluster:
 | OCI Worker 2 | OCI (A1.Flex, 2 OCPU, 12 GB) | Manager + workloads | `location=cloud` |
 | GCP Witness | GCP (e2-micro, 0.25 vCPU, 1 GB) | Manager (quorum only) | `role=witness` |
 
-Most user-facing and stateful workloads are constrained to `node.labels.location == cloud` (OCI nodes). Exceptions are the manager-scoped `socket-proxy` and `portainer-server`, plus the global `portainer-agent`, `promtail`, and `node-exporter`.
+Most user-facing and stateful workloads are constrained to `node.labels.location == cloud` (OCI nodes). Exceptions are the manager-scoped `socket-proxy`, plus the global `portainer-agent`, `promtail`, and `node-exporter`. `portainer-server` is pinned to `app-worker-1`, the primary manager where Ansible Phase 6 runs and where its node-local data volume lives.
 
 ## Stack Overview
 
@@ -20,7 +20,7 @@ Most user-facing and stateful workloads are constrained to `node.labels.location
 |-------|----------|------------|------------|
 | **gateway** | traefik, socket-proxy | `traefik`: `location == cloud` (replicas: 2); `socket-proxy`: `node.role == manager` | — |
 | **auth** | authelia, authelia-db | `location == cloud` | gateway |
-| **management** | homarr, homarr-db, portainer-server, portainer-agent | `location == cloud` (homarr); `homarr-db`: `node.hostname == app-worker-1`; `node.role == manager` (server); global (agent) | — (bootstrapped by Ansible Phase 6) |
+| **management** | homarr, homarr-db, portainer-server, portainer-agent | `location == cloud` (homarr); `homarr-db`: `node.hostname == app-worker-1`; `portainer-server`: `location == cloud` + `node.hostname == app-worker-1`; global (agent) | — (bootstrapped by Ansible Phase 6) |
 | **network** | vaultwarden, vaultwarden-db, pihole-1, pihole-2, orbital-sync | `location == cloud`; `vaultwarden-db`: `node.hostname == app-worker-2` | gateway, auth |
 | **observability** | prometheus, loki, promtail, node-exporter, grafana, grafana-db, alertmanager | `location == cloud` (stateful), global (promtail, node-exporter); `loki`: `node.hostname == app-worker-1`; `grafana-db`: `node.hostname == app-worker-2` | gateway, auth |
 | **ai-interface** | open-webui, open-webui-db, openclaw | `location == cloud`; `open-webui-db`: `node.hostname == app-worker-2` | gateway, auth |
@@ -165,6 +165,8 @@ For direct-deploy and break-glass workflows, the Infisical Agent renders host-si
 
 For Portainer-managed stacks, Terraform injects the same values into the Portainer stack definition via `portainer_stack.env`. Portainer does not read the host-rendered `/opt/stacks/<stack>/.env` files during normal GitOps redeploys.
 
+Portainer pulls compose files from the stacks repo at `refs/heads/deploy`, not `main`. The orchestrator moves that branch to the trusted `stacks_sha` (the infra repo's `stacks` gitlink) once it passes `stacks-sha-trust`, so a commit on stacks `main` reaches Portainer only through a gitlink bump. Terraform reads `stacks/stacks.yaml` from the checkout pinned to the same SHA, and refuses to plan when it is missing, not `version: 1`, lists no `portainer_managed` stack, or has a managed stack with a blank `compose_path` or no env map.
+
 Per-stack secrets are in their own Infisical paths:
 
 | Stack | Template | Infisical Path | Stack-Specific Variables |
@@ -189,7 +191,7 @@ Some stacks require configuration files that are bind-mounted from GlusterFS at 
 
 ```bash
 # Sync all config files to GlusterFS
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
 ```
 
 Stacks that are self-configuring (no config files needed): **gateway**, **management**, **network**, **media/ai-interface**, **uptime**, **cloud**.
@@ -199,7 +201,7 @@ Stacks that are self-configuring (no config files needed): **gateway**, **manage
 Host runtime assets are Ansible-managed. Use `phase7_runtime_sync` to mirror the trusted `stacks/` checkout to `/opt/stacks`, render `/etc/infisical/agent.yaml`, and refresh the local webhook helper/service on every node. The management stack template renders `/opt/stacks/management/.env` and runs a direct `docker stack deploy`. Portainer-managed stack `.env` templates are still rendered to `/opt/stacks/<stack>/.env` for break-glass direct deploys, but their normal stack environment lives in Portainer and is updated by Terraform rather than the on-node agent.
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 ## Adding a New Stack
@@ -209,7 +211,7 @@ ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.
 3. Create `.env.tmpl` for the Infisical Agent to render
 4. If the stack needs config files, add them under `stacks/<name>/config/` and add a sync task to `ansible/roles/glusterfs/tasks/sync-configs.yml`
 5. Register the stack in `stacks/infisical-agent.yaml` so host-sync-only template changes can update the runtime path
-6. Run `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` to converge `/opt/stacks` and the agent config
-7. If the stack is Portainer-managed, add its env mapping in `terraform/portainer/main.tf` so Portainer receives the required compose variables from Infisical
-8. Deploy: use direct `docker stack deploy` only for non-Portainer-managed stacks; otherwise let the normal Terraform + Portainer webhook automation own the deploy path
+6. Run `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` to converge `/opt/stacks` and the agent config
+7. If the stack is Portainer-managed, add its env mapping in `terraform/portainer/main.tf` so Portainer receives the required compose variables from Infisical. Without it the Portainer plan fails ("Every Portainer-managed stack in stacks.yaml must have a corresponding env map")
+8. Deploy: use direct `docker stack deploy` only for non-Portainer-managed stacks; otherwise bump the `stacks` gitlink in this repo and let the orchestrator move `refs/heads/deploy` and run Terraform + the Portainer webhooks
 9. Update this document and the [Deployment Runbook](deployment-runbook.md)

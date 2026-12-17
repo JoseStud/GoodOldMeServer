@@ -21,6 +21,7 @@ from typing import Protocol
 ROLE_PHASE_MAP: dict[str, str] = {
     "ansible/roles/system_user/": "phase1_base",
     "ansible/roles/storage/": "phase1_base",
+    "ansible/roles/infisical_cli/": "phase1_base",
     "ansible/roles/docker/": "phase2_docker",
     "ansible/roles/tailscale/": "phase3_tailscale",
     "ansible/roles/glusterfs/": "phase4_glusterfs",

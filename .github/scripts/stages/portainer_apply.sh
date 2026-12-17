@@ -19,6 +19,11 @@ fi
 
 SHADOW_MODE="$(to_bool "${SHADOW_MODE:-false}")"
 
+# terraform/portainer reads stacks/stacks.yaml from disk, so pin the checkout
+# to the trusted SHA before anything else. A failed fetch or checkout stops
+# the stage before terraform init.
+checkout_stacks_sha "${STACKS_SHA:-}"
+
 portainer_api_url="$(fetch_infisical_secret /management PORTAINER_API_URL)"
 portainer_admin_user="${PORTAINER_ADMIN_USER:-admin}"
 portainer_admin_password="$(fetch_infisical_secret /stacks/management PORTAINER_ADMIN_PASSWORD)"
@@ -36,9 +41,6 @@ TFC_WORKSPACE="${TFC_WORKSPACE_PORTAINER}" \
 
 terraform_args=()
 terraform_args+=("TF_VAR_portainer_endpoint_id=${portainer_endpoint_id}")
-if [[ -n "${STACKS_SHA:-}" ]]; then
-  terraform_args+=("TF_VAR_stacks_sha=${STACKS_SHA}")
-fi
 
 backend_config_file="$(mktemp)"
 trap 'rm -f "${backend_config_file}"' EXIT

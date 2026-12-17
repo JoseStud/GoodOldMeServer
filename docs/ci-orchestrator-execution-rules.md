@@ -45,9 +45,11 @@ Top-level GHA jobs:
 Within `dagger-pipeline`, phases execute in this order:
 
 1. **Preflight** (parallel): stacks-sha-trust + secret-validation; inventory-handover (if needed)
-2. **Network policy sync + Cloudflare DNS sync** (parallel): depends on preflight completing. DNS sync parses Traefik `Host(...)` rules from Portainer-managed compose files and reconciles round-robin A records once per unique hostname via `ci_pipeline/phases/dns.py`.
-3. **Ansible** (host subprocess): bootstrap and/or host-sync, using Tailscale SSH; depends on inventory-handover + network-policy-sync
-4. **Portainer**: post-bootstrap-secret-check, config-sync (host subprocess), portainer-api-preflight, portainer-apply, health-gated-redeploy; depends on network-policy-sync
+2. **Cloudflare DNS sync**: depends on preflight completing. DNS sync parses Traefik `Host(...)` rules from Portainer-managed compose files and reconciles round-robin A records once per unique hostname via `ci_pipeline/phases/dns.py`.
+3. **Ansible** (host subprocess): bootstrap and/or host-sync, always over Tailscale SSH (every host is resolved to its Tailscale IPv4; no public-IPv4 fallback); depends on inventory-handover
+4. **Portainer**: post-bootstrap-secret-check, config-sync (host subprocess), portainer-api-preflight (always handed the disabled `{"oci_ssh":{"enabled":false,"source_ranges":[]}}` policy), stacks-deploy-ref, portainer-apply-debug, portainer-apply, health-gated-redeploy. stacks-deploy-ref runs when portainer apply or health redeploy is enabled and moves `refs/heads/deploy` in the stacks repo to the trusted `stacks_sha` (read-only under `SHADOW_MODE`); if it fails, no Portainer stack is created, updated or redeployed
+
+No stage writes the Terraform Cloud `network_access_policy` variable. The former `network-policy-sync` and `network-policy-revoke-ssh` stages were removed; their scripts are operator-run break-glass tools (see [SSH break-glass](network-architecture.md#ssh-break-glass)).
 
 Execution is gated by Python conditionals in `ci_pipeline/__main__.py` based on the toggle env vars from `compute-context`.
 
@@ -59,8 +61,9 @@ This trust boundary applies to:
 
 - runtime sync
 - config sync
-- Portainer apply manifest selection
-- health-gated webhook redeploy
+- Portainer stack source: every stack deploys from `refs/heads/deploy`, which stacks-deploy-ref moves to the trusted `stacks_sha`
+- Portainer apply manifest: `stacks/stacks.yaml` read from the checkout pinned to `stacks_sha`
+- health-gated webhook redeploy, which also refuses to fire unless `refs/heads/deploy` equals `stacks_sha`
 
 ## Concurrency
 

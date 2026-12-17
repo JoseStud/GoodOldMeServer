@@ -11,13 +11,13 @@ Personal homelab/cloud server infrastructure using a four-layer architecture:
 
 - [Terraform](https://www.terraform.io/) >= 1.5.0
 - [Ansible](https://docs.ansible.com/) with `cloud.terraform` collection
-- [Tailscale](https://tailscale.com/) account with an auth key
+- [Tailscale](https://tailscale.com/) account with an OAuth client (`auth_keys` scope, `tag:server`) that Terraform uses to create the per-node enrollment keys
 - [Infisical](https://infisical.com/) account with project configured
 - OCI free-tier account (Ampere A1 instances + block volumes)
 - GCP free-tier account (e2-micro instance)
 - SSH CA key pair for certificate-based authentication
 - Terraform Cloud workspace variable for network policy:
-  - `TF_VAR_network_access_policy` — JSON object with `oci_ssh.enabled` (bool) and `oci_ssh.source_ranges` (IPv4 CIDRs). Auto-managed by CI scripts; only needed for public-IP SSH during initial bootstrap before Tailscale is established. Once the Tailscale mesh is up, the pipeline prefers Tailscale SSH and the `enabled` flag can be set to `false`.
+  - `TF_VAR_network_access_policy` — JSON object with `oci_ssh.enabled` (bool) and `oci_ssh.source_ranges` (IPv4 CIDRs). Operator-managed break-glass only: keep it at `{"oci_ssh":{"enabled":false,"source_ranges":[]}}`. No pipeline stage writes it. Every node joins the tailnet at first boot and all automated SSH goes over Tailscale, so it is enabled only for an operator `/32` during an SSH break-glass window (see [docs/network-architecture.md](docs/network-architecture.md#ssh-break-glass)).
 
 ## Quick Start
 
@@ -52,3 +52,5 @@ For the canonical orchestration execution contract, see the [CI Plan Contract](d
 This project uses a centralized documentation structure to keep the code directories clean.
 
 👉 **[Read the Documentation](docs/index.md)**
+
+Behavioral specs live in [`openspec/`](openspec/) ([OpenSpec](https://github.com/Fission-AI/OpenSpec), `spec-driven` schema). `openspec/specs/` describes how each capability behaves today, including known defects, and `openspec/changes/` holds proposed changes. Run `openspec list --specs` and `openspec validate --all --strict` to browse and check them.

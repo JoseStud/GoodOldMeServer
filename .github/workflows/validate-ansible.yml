@@ -5,6 +5,7 @@ on:
     paths:
       - "ansible/**"
       - ".ansible-lint"
+      - "ci/src/ci_pipeline/context.py"
       - ".github/ci/**"
       - ".github/actions/**"
       - ".github/workflows/**"
@@ -15,6 +16,7 @@ on:
     paths:
       - "ansible/**"
       - ".ansible-lint"
+      - "ci/src/ci_pipeline/context.py"
       - ".github/ci/**"
       - ".github/actions/**"
       - ".github/workflows/**"
@@ -35,6 +37,10 @@ concurrency:
 jobs:
   ansible-validate:
     runs-on: ubuntu-latest
+    env:
+      # provision.yml imports its roles statically, so they must resolve
+      # while the playbook is parsed (same setting as ansible_run.sh).
+      ANSIBLE_ROLES_PATH: ansible/roles
 
     steps:
       - name: Checkout
@@ -80,3 +86,9 @@ jobs:
           localhost ansible_connection=local
           EOF
           ansible-playbook -i /tmp/ansible-syntax.ini --syntax-check ansible/playbooks/provision.yml
+
+      # Lists each ROLE_PHASE_MAP phase tag and sync-configs against the
+      # localhost inventory above; fails when a tag reaches none of its
+      # roles' tasks or a role has no phase mapping. No hosts, no secrets.
+      - name: Check phase tag scoping
+        run: python3 .github/scripts/ansible/check_tag_scoping.py --inventory /tmp/ansible-syntax.ini

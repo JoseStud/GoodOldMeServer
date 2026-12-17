@@ -70,6 +70,12 @@ jobs:
       - name: Terraform validate
         run: terraform -chdir=${{ matrix.root }} validate
 
+      # Manifest plan guards (no providers, no network): see
+      # terraform/portainer/tests/manifest_guards.tftest.hcl.
+      - name: Terraform test
+        if: matrix.root == 'terraform/portainer'
+        run: terraform -chdir=${{ matrix.root }} test
+
   # portainer-live-plan (and cloud-runner-guard) were removed. That job ran
   # terraform/portainer-root plan in SHADOW_MODE on the cloud static runner to
   # give PR-time feedback. Removed because: (1) it was the sole reason the cloud

@@ -51,7 +51,8 @@ graph TB
 | Source | Destination | Protocol/Port | Purpose | Enforcement point |
 |--------|-------------|---------------|---------|-------------------|
 | Internet clients | OCI workers (`app-worker-1`, `app-worker-2`) | TCP `80`, `443` | Public HTTP/HTTPS ingress to Traefik entrypoints | OCI Gateway NSG ingress rules (`gateway_http`, `gateway_https`) |
-| `ubuntu-latest` GHA runner (ephemeral) IPv4 egress | OCI workers | TCP `22` | Ansible/SSH administrative access to OCI nodes | OCI NSG SSH rule driven by `TF_VAR_network_access_policy.oci_ssh.source_ranges` |
+| `ubuntu-latest` GHA runner (ephemeral tailnet node, `tag:ci`) | OCI workers and GCP witness (Tailscale IPs) | TCP `22` over Tailscale (`tag:ci`→`tag:server`) | Ansible/SSH administrative access to every node, on every run | Tailscale ACL and SSH policy. No public TCP 22: the VCN default security list has no SSH rule |
+| Operator workstation (break-glass window only) | OCI workers (public IPv4) | TCP `22` | Emergency SSH when a node is off the tailnet or Tailscale SSH is broken | `gateway-nsg` `ssh` rule per operator `/32`, present only while the operator has enabled `network_access_policy.oci_ssh` (see [SSH break-glass](#ssh-break-glass)) |
 | Dagger pipeline container (via Tailscale SOCKS5 proxy) | `app-worker-1` Tailscale IP, TCP `9000` | TCP `9000` | Terraform Portainer provider calls and webhook automation traffic | Tailscale mesh ACL (WireGuard) — no public IP allowlist. `portainer-api.<BASE_DOMAIN>` Traefik route removed. |
 | Swarm manager nodes (all 3) | Swarm manager nodes (all 3) | TCP `2377`, TCP/UDP `7946`, UDP `4789` | Swarm control-plane, gossip, and overlay networking | Docker Swarm over Tailscale mesh; nodes are joined with Tailscale advertise addresses |
 | OCI workers + GCP witness | GlusterFS peers/bricks | TCP `24007` + GlusterFS brick ports | GlusterFS peer management and replicated storage traffic | GlusterFS daemon configuration over Tailscale private network |
@@ -69,9 +70,9 @@ All 3 nodes (2 OCI workers + 1 GCP witness) are connected via a [Tailscale](http
 
 ### How It's Provisioned
 
-1. Terraform bootstraps Tailscale on the GCP witness at first boot via the instance startup script so the node becomes reachable through MagicDNS without public IPv4 SSH.
-2. Ansible Phase 3 runs the `tailscale` role across all nodes. On OCI, this usually means install + auth; on the witness, it usually means verify and repair if needed.
-3. Any node whose backend is not already `Running` authenticates with `tailscale up --authkey=$TAILSCALE_AUTH_KEY --ssh`.
+1. Terraform (`terraform/infra`) creates one Tailscale auth key per instance with the `tailscale/tailscale` provider: single-use, pre-authorized, tagged `tag:server`, expiring one hour after creation, and never recreated. The provider authenticates with an OAuth client (`auth_keys` scope, `tag:server`) stored in Infisical `/infrastructure` as `TAILSCALE_OAUTH_CLIENT_ID` / `TAILSCALE_OAUTH_CLIENT_SECRET`. No reusable key lands on any VM.
+2. Every node joins the tailnet at first boot with its own key, so no node ever needs public SSH: OCI workers through cloud-init `runcmd` (`--hostname=app-worker-N`), the GCP witness through its instance startup script (`--hostname=swarm-witness`), both with `--ssh --advertise-tags=tag:server --accept-dns=false`. The witness script re-runs on every boot but skips `tailscale up` once the backend is `Running`.
+3. Ansible Phase 3 runs the `tailscale` role across all nodes as a verification pass. Only a node whose backend is not already `Running` re-authenticates with `tailscale up --authkey=$TAILSCALE_AUTH_KEY --ssh` (Infisical `/infrastructure`; used by this role only).
 4. After authentication, nodes discover each other through Tailscale's coordination server.
 5. Direct WireGuard tunnels are established, or traffic is relayed through Tailscale DERP when direct connectivity is not possible.
 
@@ -82,7 +83,7 @@ All 3 nodes (2 OCI workers + 1 GCP witness) are connected via a [Tailscale](http
 | **Docker Swarm** | `swarm init` and `swarm join` use `--advertise-addr <tailscale_ip>` so all Raft and gossip traffic flows over encrypted tunnels |
 | **GlusterFS** | Brick endpoints use Tailscale IPv4 addresses — replication traffic is encrypted without needing separate TLS configuration |
 
-The GCP witness bootstraps Tailscale at first boot via Terraform's instance startup script before Ansible connects. On a healthy run, Ansible Phase 3 on the witness is mostly a verification pass; if first-boot registration failed or drifted, the same role can re-authenticate it.
+Every node bootstraps Tailscale at first boot (OCI cloud-init, witness startup script) before Ansible connects, and CI Ansible reaches every node only over Tailscale. On a healthy run, Ansible Phase 3 is a verification pass; if a node's registration drifted while it stays reachable, the same role can re-authenticate it.
 
 ## Docker Swarm Topology
 
@@ -219,11 +220,10 @@ The `dagger-pipeline` job in `orchestrator.yml` runs on `ubuntu-latest` with the
 
 | Destination | Protocol/Port | Purpose |
 |-------------|---------------|---------|
-| `api.ipify.org` | HTTPS (443) | Detect runner public IPv4 for OCI SSH policy validation |
-| All inventory hosts (OCI workers + GCP witness via Tailscale MagicDNS) | TCP 22 | SSH reachability preflight |
+| All inventory hosts (OCI workers + GCP witness, resolved to their Tailscale IPs) | TCP 22 over Tailscale | Ansible SSH (Tailscale SSH, `tag:ci`→`tag:server`); there is no public-IPv4 fallback |
 | `app-worker-1` Tailscale IP, port `9000` (via SOCKS5 proxy) | HTTP (9000) | Portainer API preflight and `portainer-apply` (Terraform Portainer provider) — accessed over the Tailscale mesh, not via a public Traefik route |
 
-If the self-hosted runner has egress restrictions (firewall, security group, etc.), these destinations **must** be allow-listed. IP detection uses `curl --retry 3 --retry-delay 1 --max-time 10` and will fail the pipeline if the external APIs are unreachable.
+If the self-hosted runner has egress restrictions (firewall, security group, etc.), these destinations **must** be allow-listed, together with the Tailscale coordination and DERP endpoints the Tailscale action needs.
 
 ### External Traffic
 
@@ -266,19 +266,22 @@ Pi-hole instances use **host-mode** port 53 (UDP/TCP) to bypass Docker Swarm's i
 | **Port mode** | Both entrypoints use `mode: host` — no Swarm ingress mesh for HTTP traffic |
 | **Forward auth** | Services reference `authelia@docker` middleware for SSO enforcement |
 
-## Network Policy Sync — Idempotent Mutation Contract
+## SSH Break-Glass
 
-The network-policy-sync stage in the `dagger-pipeline` preflight phase (`ci_pipeline/phases/preflight.py`) writes to one external system before the main pipeline stages execute:
+Public TCP 22 is closed on every node: the OCI VCN default security list has no SSH rule, `gateway-nsg` has an SSH rule only during an operator break-glass window, and the witness has no SSH firewall rule. No pipeline stage writes the Terraform Cloud `network_access_policy` variable; the owner keeps it at `{"oci_ssh":{"enabled":false,"source_ranges":[]}}`. When Tailscale is unavailable, work down this ladder:
 
-1. **TFC variable sets** — the runner's current public IPv4 is written to Terraform Cloud as `TF_VAR_network_access_policy`, which controls OCI NSG SSH rules.
+1. **Tailscale coordination-plane outage.** Existing WireGuard tunnels between enrolled nodes keep carrying Swarm, GlusterFS and Portainer traffic, and public 80/443 is unaffected. CI cannot enroll its ephemeral runner, so the orchestrator fails at "Connect to Tailnet" before it changes anything. Wait it out.
+2. **One OCI node off the tailnet, or Tailscale SSH broken.** Open a break-glass window for your own `/32`:
+   ```bash
+   # Dry run: validates the policy, writes nothing to Terraform Cloud
+   SHADOW_MODE=true BREAK_GLASS_POLICY_JSON='{"oci_ssh":{"enabled":true,"source_ranges":["<operator IPv4>/32"]}}' \
+     bash .github/scripts/stages/network_policy_sync.sh
+   # Real write (needs Infisical and TFC credentials: TFC_TOKEN, TFC_ORGANIZATION, TFC_WORKSPACE_INFRA, INFISICAL_PROJECT_ID)
+   BREAK_GLASS_POLICY_JSON='{"oci_ssh":{"enabled":true,"source_ranges":["<operator IPv4>/32"]}}' \
+     bash .github/scripts/stages/network_policy_sync.sh
+   ```
+   Or edit the variable in the Terraform Cloud UI. Writing the variable opens nothing by itself: queue and confirm an infra run (target `module.oci.oci_core_network_security_group_security_rule.ssh` if other diffs are pending). Then SSH to the worker's public IPv4 with a certificate signed by the SSH CA (sshd listens on all interfaces and trusts the CA). Close the window with `bash .github/scripts/stages/network_policy_revoke_ssh.sh` (or the UI) and another confirmed infra run, which destroys the SSH rules.
+3. **sshd or networking broken on an OCI worker.** Use the OCI Console Connection (serial console) and boot GRUB into single-user mode. Ubuntu cloud users have no password.
+4. **Witness unreachable.** It is quorum-only, so the cluster keeps 2 of 3 managers. Use the GCP serial console (requires `serial-port-enable` metadata and a local password). Alternatively, temporarily wire the gcp module's IPv6 `allow-ssh` inputs (`ssh_enabled`, `ssh_allowed_cidrs`, unwired at the infra root) together with an `ssh-keys` metadata entry, because the witness's sshd does not trust the SSH CA.
 
-> `PORTAINER_AUTOMATION_ALLOWED_CIDRS` (Infisical allowlist sync) was removed. The Portainer API is now accessed directly over the Tailscale mesh (`http://<ts_ip>:9000`) — no public Traefik route or IP allowlist applies.
-
-### Why mutations that persist through failure are safe here
-
-These writes are **idempotent** for two reasons:
-
-- **Derived from stable inputs**: the policy value is computed from the runner's current egress IPv4 (fetched via `api.ipify.org`) and the static network architecture. The same runner always produces the same value.
-- **Re-sync on next run**: if downstream stages fail after the policy sync succeeds, the next pipeline run re-executes `network-policy-sync` and writes identical values — there is no drift.
-
-Because the policy describes *who is allowed to connect*, leaving a stale-but-correct value in place between runs has no adverse effect. The worst-case scenario (runner IP changes between runs) is resolved on the next sync, not by a rollback.
+> `network_policy_sync.sh` and `network_policy_revoke_ssh.sh` are operator tools; the orchestrator never runs them. `PORTAINER_AUTOMATION_ALLOWED_CIDRS` (Infisical allowlist sync) was removed earlier: the Portainer API is accessed directly over the Tailscale mesh (`http://<ts_ip>:9000`), with no public Traefik route or IP allowlist.

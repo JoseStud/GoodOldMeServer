@@ -2,7 +2,6 @@ terraform {
   required_providers {
     portainer = { source = "portainer/portainer", version = "~> 1.0" }
     infisical = { source = "Infisical/infisical", version = ">= 0.8.0" }
-    http      = { source = "hashicorp/http", version = ">= 3.0.0" }
   }
 }
 
@@ -22,20 +21,15 @@ variable "repository_url" {
 }
 
 variable "repository_reference" {
-  description = "Git reference to deploy from"
+  description = "Git reference Portainer deploys from. refs/heads/deploy is advanced to the trusted STACKS_SHA by the orchestrator's stacks-deploy-ref stage."
   type        = string
-  default     = "refs/heads/main"
+  default     = "refs/heads/deploy"
 }
 
-variable "stacks_sha" {
-  description = "Optional immutable stacks repository commit SHA that overrides stacks_manifest_url only"
+variable "stacks_manifest_path" {
+  description = "Optional path to stacks.yaml. Defaults to the stacks submodule checkout at the repository root, which portainer-apply pins to STACKS_SHA."
   type        = string
   default     = null
-
-  validation {
-    condition     = var.stacks_sha == null || can(regex("^[0-9a-f]{40}$", var.stacks_sha))
-    error_message = "stacks_sha must be null or a 40-character lowercase hexadecimal commit SHA."
-  }
 }
 
 variable "infisical_project_id" {
@@ -63,30 +57,9 @@ variable "license_key" {
   sensitive   = true
 }
 
-variable "stacks_manifest_url" {
-  description = "URL of the stacks manifest (stacks.yaml) used to define Portainer-managed stacks"
-  type        = string
-  default     = "https://raw.githubusercontent.com/JoseStud/stacks/main/stacks.yaml"
-}
-
-variable "stacks_manifest_token" {
-  description = "Optional bearer token used to fetch a private stacks manifest URL"
-  type        = string
-  default     = null
-  sensitive   = true
-}
-
 # ──────────────────────────────────────────────
 # Stack Definitions
 # ──────────────────────────────────────────────
-
-data "http" "stacks_manifest" {
-  url = local.effective_stacks_manifest_url
-
-  request_headers = var.stacks_manifest_token != null && trimspace(var.stacks_manifest_token) != "" ? {
-    Authorization = "Bearer ${var.stacks_manifest_token}"
-  } : {}
-}
 
 data "infisical_secrets" "infrastructure" {
   env_slug     = "prod"
@@ -136,31 +109,17 @@ data "infisical_secrets" "congreso" {
   folder_path  = "/stacks/congreso"
 }
 
-locals {
-  has_stacks_sha = var.stacks_sha != null
-  github_repo_path = startswith(var.repository_url, "https://github.com/") ? trimprefix(var.repository_url, "https://github.com/") : (
-    startswith(var.repository_url, "git@github.com:") ? trimprefix(var.repository_url, "git@github.com:") : ""
-  )
-  github_repo_path_trimmed = trimsuffix(local.github_repo_path, ".git")
-  github_repo_parts        = local.github_repo_path_trimmed != "" ? split("/", local.github_repo_path_trimmed) : []
-  github_repo_valid = length(local.github_repo_parts) == 2 && alltrue([
-    for part in local.github_repo_parts :
-    trimspace(part) != ""
-  ])
-  github_repo_owner = local.github_repo_valid ? local.github_repo_parts[0] : null
-  github_repo_name  = local.github_repo_valid ? local.github_repo_parts[1] : null
-  effective_stacks_manifest_url = local.has_stacks_sha ? (
-    local.github_repo_valid ? "https://raw.githubusercontent.com/${local.github_repo_owner}/${local.github_repo_name}/${var.stacks_sha}/stacks.yaml" : var.stacks_manifest_url
-  ) : var.stacks_manifest_url
-  stacks_manifest = yamldecode(data.http.stacks_manifest.response_body)
-  stack_entries   = try(local.stacks_manifest.stacks, {})
+module "stacks_manifest" {
+  source = "./stacks-manifest"
 
-  # Map of stack name -> compose file path for Portainer-managed stacks only.
-  stacks = {
-    for name, cfg in local.stack_entries :
-    name => cfg.compose_path
-    if try(cfg.portainer_managed, false)
-  }
+  manifest_path   = coalesce(var.stacks_manifest_path, "${path.module}/../../stacks/stacks.yaml")
+  env_stack_names = keys(local.portainer_stack_envs)
+}
+
+locals {
+  # Portainer-managed stacks (name -> compose_path) from the pinned local
+  # manifest, after the plan guards in ./stacks-manifest.
+  stacks = module.stacks_manifest.stacks
 
   infrastructure_secrets = { for key, secret in data.infisical_secrets.infrastructure.secrets : key => secret.value }
   gateway_secrets        = { for key, secret in data.infisical_secrets.gateway.secrets : key => secret.value }
@@ -240,40 +199,6 @@ locals {
   has_git_auth = var.git_username != null && var.git_password != null
 }
 
-check "stacks_sha_requires_github_repository_url" {
-  assert {
-    condition     = !local.has_stacks_sha || local.github_repo_valid
-    error_message = "stacks_sha requires repository_url to use https://github.com/<owner>/<repo>.git or git@github.com:<owner>/<repo>.git format so Terraform can derive the raw GitHub manifest URL."
-  }
-}
-
-check "stacks_manifest_version" {
-  assert {
-    condition     = try(local.stacks_manifest.version, 0) == 1
-    error_message = "stacks.yaml must define version: 1."
-  }
-}
-
-check "stacks_manifest_compose_paths" {
-  assert {
-    condition = alltrue([
-      for name, cfg in local.stacks :
-      trimspace(cfg) != ""
-    ])
-    error_message = "All portainer_managed stacks in stacks.yaml must define a non-empty compose_path."
-  }
-}
-
-check "portainer_stack_envs_cover_all_managed_stacks" {
-  assert {
-    condition = alltrue([
-      for name in keys(local.stacks) :
-      contains(keys(local.portainer_stack_envs), name)
-    ])
-    error_message = "Every Portainer-managed stack in stacks.yaml must have a corresponding env map in local.portainer_stack_envs."
-  }
-}
-
 # ──────────────────────────────────────────────
 # Portainer Stacks (Swarm + GitOps)
 # ──────────────────────────────────────────────
@@ -301,7 +226,9 @@ resource "portainer_stack" "swarm" {
   repository_password           = local.has_git_auth ? var.git_password : null
 
   dynamic "env" {
-    for_each = local.portainer_stack_envs[each.key]
+    # lookup() so a stack without an env map surfaces as the stacks_manifest
+    # guard's error instead of an index error here.
+    for_each = lookup(local.portainer_stack_envs, each.key, {})
 
     content {
       name  = env.key
