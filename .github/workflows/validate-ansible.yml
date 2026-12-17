@@ -35,6 +35,10 @@ concurrency:
 jobs:
   ansible-validate:
     runs-on: ubuntu-latest
+    env:
+      # provision.yml imports its roles statically, so they must resolve
+      # while the playbook is parsed (same setting as ansible_run.sh).
+      ANSIBLE_ROLES_PATH: ansible/roles
 
     steps:
       - name: Checkout

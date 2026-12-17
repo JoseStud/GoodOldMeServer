@@ -76,6 +76,7 @@ Role path to phase tag mapping:
 
 - `ansible/roles/system_user/` -> `phase1_base`
 - `ansible/roles/storage/` -> `phase1_base`
+- `ansible/roles/infisical_cli/` -> `phase1_base`
 - `ansible/roles/docker/` -> `phase2_docker`
 - `ansible/roles/tailscale/` -> `phase3_tailscale`
 - `ansible/roles/glusterfs/` -> `phase4_glusterfs`

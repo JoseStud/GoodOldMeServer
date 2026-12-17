@@ -20,11 +20,11 @@ Before deploying any stack, verify that all infrastructure layers are operationa
 | `PORTAINER_ADMIN_PASSWORD` set | `echo $PORTAINER_ADMIN_PASSWORD` is non-empty | `export PORTAINER_ADMIN_PASSWORD='...'` (bcrypt-hashed by Ansible and written to `/stacks/management` during bootstrap) |
 | Tailscale mesh active | `tailscale status` on each node shows 3 peers | `tailscale up --authkey=...` |
 | GlusterFS mounted | `df -h /mnt/swarm-shared` on OCI nodes | `mount -t glusterfs localhost:/swarm_data /mnt/swarm-shared` |
-| Config files synced | `ls /mnt/swarm-shared/auth/authelia/config/configuration.yml` | `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` |
+| Config files synced | `ls /mnt/swarm-shared/auth/authelia/config/configuration.yml` | `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs` |
 | Docker Swarm initialized | `docker node ls` shows 3 managers (2 Ready + 1 Ready) | Re-run Ansible `swarm` role |
 | `traefik_proxy` network exists | `docker network ls \| grep traefik_proxy` | `docker network create --driver overlay --attachable traefik_proxy` |
 | Infisical Agent running | `systemctl status infisical-agent` | See [Agent Installation](infisical-workflow.md#installing-the-agent) |
-| `.env` files rendered | `ls /opt/stacks/*/.env` | Re-run `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` |
+| `.env` files rendered | `ls /opt/stacks/*/.env` | Re-run `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` |
 
 ## Deployment Order
 
@@ -116,7 +116,7 @@ If you are running the normal full bootstrap path (`provision.yml` without phase
 **1. Sync config files to GlusterFS:**
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
 # This copies stacks/auth/config/configuration.yml to /mnt/swarm-shared/auth/authelia/config/
 # seeds users_database.yml only if it is missing, syncs the static observability config files,
 # and seeds alertmanager.yml only if the runtime-managed file is not there yet.
@@ -170,7 +170,7 @@ Each user goes directly under `users:`. Add or remove user entries as needed, bu
 If you are **not** already using the normal full bootstrap/orchestrator path, and `phase7_runtime_sync` has not already been converged on this environment, or you changed the agent/helper/template implementation itself, run:
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 After phase 7 is installed once, normal user-database updates do **not** require rerunning Ansible. Update `AUTHELIA_USERS_DATABASE_YAML` in Infisical and the existing Infisical Agent will:
@@ -429,12 +429,12 @@ For a full stack rollback, you'll need to redeploy with the previous docker-comp
 git -C stacks checkout HEAD~1 -- <stack>/docker-compose.yml
 
 # Re-sync the host runtime copy, then re-deploy from /opt/stacks
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 docker stack deploy -c /opt/stacks/<stack>/docker-compose.yml <stack>
 
 # Don't forget to restore the current version after
 git -C stacks checkout main -- <stack>/docker-compose.yml
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 ## Troubleshooting
@@ -522,7 +522,7 @@ sudo systemctl restart systemd-resolved
 The Ansible `phase2_docker` role now enforces this automatically on OCI Ubuntu workers, so rerunning that phase is the durable fix:
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase2_docker
 ```
 
 ### Loki Crash Loop After OOM or Hard Reboot

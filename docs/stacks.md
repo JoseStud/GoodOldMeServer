@@ -189,7 +189,7 @@ Some stacks require configuration files that are bind-mounted from GlusterFS at 
 
 ```bash
 # Sync all config files to GlusterFS
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags sync-configs
 ```
 
 Stacks that are self-configuring (no config files needed): **gateway**, **management**, **network**, **media/ai-interface**, **uptime**, **cloud**.
@@ -199,7 +199,7 @@ Stacks that are self-configuring (no config files needed): **gateway**, **manage
 Host runtime assets are Ansible-managed. Use `phase7_runtime_sync` to mirror the trusted `stacks/` checkout to `/opt/stacks`, render `/etc/infisical/agent.yaml`, and refresh the local webhook helper/service on every node. The management stack template renders `/opt/stacks/management/.env` and runs a direct `docker stack deploy`. Portainer-managed stack `.env` templates are still rendered to `/opt/stacks/<stack>/.env` for break-glass direct deploys, but their normal stack environment lives in Portainer and is updated by Terraform rather than the on-node agent.
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 ## Adding a New Stack
@@ -209,7 +209,7 @@ ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.
 3. Create `.env.tmpl` for the Infisical Agent to render
 4. If the stack needs config files, add them under `stacks/<name>/config/` and add a sync task to `ansible/roles/glusterfs/tasks/sync-configs.yml`
 5. Register the stack in `stacks/infisical-agent.yaml` so host-sync-only template changes can update the runtime path
-6. Run `ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` to converge `/opt/stacks` and the agent config
+6. Run `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync` to converge `/opt/stacks` and the agent config
 7. If the stack is Portainer-managed, add its env mapping in `terraform/portainer/main.tf` so Portainer receives the required compose variables from Infisical
 8. Deploy: use direct `docker stack deploy` only for non-Portainer-managed stacks; otherwise let the normal Terraform + Portainer webhook automation own the deploy path
 9. Update this document and the [Deployment Runbook](deployment-runbook.md)

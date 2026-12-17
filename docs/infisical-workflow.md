@@ -350,7 +350,7 @@ Generate the Universal Auth credentials in Infisical under **Access Control → 
 Run the managed convergence path with:
 
 ```bash
-ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
+ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml --tags phase7_runtime_sync
 ```
 
 Verify the managed runtime state with:
