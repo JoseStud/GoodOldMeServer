@@ -117,3 +117,15 @@ Push A holds the pipeline and transport (D1, D3 code), and touches only `.github
 - What are the exact Tailscale machine names of the existing workers (`app-worker-N` or `oci-node-N`)? Resolution tries both, and new workers use `app-worker-N`, so this only affects docs.
 - The key `expiry` value: one hour is the ceiling the spec allows. A shorter value (e.g. 30 min for the witness) can be tuned later without spec changes.
 - Whether to adopt Tailscale workload identity federation for TFC later (D4 alternative).
+
+## Implementation Notes
+
+- **Lock file platforms (D4, task 5.1).** The `tailscale/tailscale` entry (0.30.0, constraint `~> 0.30.0`, the current minor) was added with `terraform init`, keeping the platform set the committed lock files already use: one `h1:` hash for linux_amd64 plus the registry `zh:` hashes. No darwin_arm64 `h1:` was added. `init -lockfile=readonly` passes, and the `zh:` hashes still verify downloads on other platforms.
+- **Worker cloud-init (D5).** cloud-init runs `runcmd` with `/bin/sh`, so the Tailscale steps are POSIX. `install.sh` is downloaded to a file and then run with `sh`, because `curl | sh` would hide a failed download without `pipefail`. Like the witness, the worker waits up to 60 s for the `tailscaled` socket before `tailscale up`, and a failed install or join exits 1 with "Failed to install Tailscale after 3 attempts" or "Failed to authenticate app-worker-N with Tailscale after 3 attempts".
+- **Witness guard (D6).** The witness reads `BackendState` with `sed`, not `jq`, because the Debian image does not guarantee `jq`. It polls 30 times, 2 s apart.
+- **Default security list (D2).** The list gets the module's `freeform_tags`. Its `display_name` is left as OCI set it.
+- **`secret_validation.sh` is unchanged.** The baseline "Infra-only validation" scenario requires exactly four secrets. secret-validation also runs after infra-apply, so it could not stop a bad plan anyway. A missing OAuth key already fails the plan with an invalid-index error.
+- **`ansible_run.sh`.** While re-indenting the alias loop, the duplicate check moved from `printf | grep -q` to `grep -q < <(printf …)`. Under `pipefail` the pipe form can report a false "not found" (ShellCheck SC2337).
+- **Tests.** Besides `ci/tests/test_pipeline_layering.py` (task 2.3), `ci/tests/test_ansible_run_transport.py` runs `ansible_run.sh` with stub binaries. It checks that every host resolves to its Tailscale IP whatever `RUN_INFRA_APPLY`/`PREFER_TAILSCALE_SSH` say, and that a peer that never appears fails the run before `ansible-playbook` starts. The layering test compares only the stages named in the spec scenarios, so stages added by other changes do not change its result.
+- **Extra docs.** `docs/backup-strategy.md` (node replacement now needs the paired key replace) and a witness re-enrollment note in `docs/terraform/gcp.md` (replace only `tailscale_tailnet_key.witness`, then reboot within the hour).
+- **Left as is.** `ci/src/ci_pipeline/proxy.py` still lists `ipify.org` in `NO_PROXY`. It is harmless, and no pipeline stage contacts it any more.
