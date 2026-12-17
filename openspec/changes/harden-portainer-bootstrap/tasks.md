@@ -91,7 +91,7 @@
 No Terraform or Python files change, so `terraform fmt -check`/`validate` are not needed. `pytest` in `ci/` still runs as a regression guard.
 
 - [x] 6.1 Run `ansible-lint -c .ansible-lint ansible` and `ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook --syntax-check -i ansible/inventory/terraform.yml ansible/playbooks/provision.yml`. Both must pass.
-- [ ] 6.2 Run `shellcheck .github/scripts/stages/*.sh` and `cd ci && pytest`. Both must pass.
+- [x] 6.2 Run `shellcheck .github/scripts/stages/*.sh` and `cd ci && pytest`. Both must pass.
 - [ ] 6.3 With the repository variable `SHADOW_MODE=true`, trigger `orchestrator.yml` via `workflow_dispatch` (`ansible_only=true`). Verify that secret validation passes and that the Ansible stage logs `SHADOW_MODE=true: skipping Ansible mutation run.` Then reset `SHADOW_MODE`.
 - [ ] 6.4 First live run that executes phase 6 (a full run, or a tag-scoped run once `fix-ansible-tag-scoping` lands). Verify:
   - the summary shows `Health: OK` and `Admin Hash: reused (verified against PORTAINER_ADMIN_PASSWORD)`;

@@ -123,21 +123,9 @@
 
     # === Phase 6: Portainer bootstrap (management stack + API key for Terraform) ===
     # The import copies its `when` onto every role task, so other hosts skip
-    # each task. The role's run_once tasks (controller-side Infisical writes,
-    # one of which reads this host's ts_ip fact from phase 5) are evaluated
-    # only for the first active host of the play, so that host must be the
-    # primary manager. CI's inventory-ci.yml lists oci-node-1 first.
-    - name: Check that the primary manager leads the play
-      ansible.builtin.assert:
-        that: ansible_play_hosts[0] == inventory_hostname
-        fail_msg: >-
-          {{ inventory_hostname }} (groups['oci_nodes'][0]) is not the first
-          active host of this play, so the run_once tasks of portainer_bootstrap
-          would be skipped. List the oci_nodes hosts first in the inventory.
-        quiet: true
-      when: inventory_hostname == groups['oci_nodes'][0]
-      tags: [phase6_portainer]
-
+    # each task. The role's controller-side Infisical writes avoid run_once
+    # (which would evaluate `when` only for the play's first host) and rely on
+    # this guard alone, so they work whatever the inventory order.
     - name: Run portainer_bootstrap role
       ansible.builtin.import_role:
         name: portainer_bootstrap
